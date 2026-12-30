@@ -22,13 +22,13 @@ Library, without the derive:
 
 ```toml
 [dependencies]
-bgpkit-snap = "0.2"
+bgpkit-snap = "0.3"
 ```
 
 With `#[derive(SnapValue)]` (brings `syn` and `quote` into your build):
 
 ```toml
-bgpkit-snap = { version = "0.2", features = ["derive"] }
+bgpkit-snap = { version = "0.3", features = ["derive"] }
 ```
 
 The CLI (binary `bgpkit-snap`: `snap` is Ubuntu's):

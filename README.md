@@ -13,7 +13,7 @@ tries and their sections, not of the file: `created_at` and the rest of the
 provenance in the header are deliberately outside it. A journal turns a live, mutable tree into the
 next snapshot without losing updates.
 
-Status: **0.2.0**, pre-stable. The interface is expected to change; `0.2.x` is
+Status: **0.3.0**, pre-stable. The interface is expected to change; `0.3.x` is
 deliberate rather than modesty, because a container format that real services depend on
 needs a year of use before its API can be called settled. The published
 `1.0.0-rc.3` predates the owned view, `TreeId`, `to_snapshot`, merge and the journal

@@ -1,6 +1,6 @@
 # bgpkit-snap: developer guide
 
-Status: 0.2.0, pre-stable. The API will change between minor versions: this is a
+Status: 0.3.0, pre-stable. The API will change between minor versions: this is a
 format and a library that real services have not yet leaned on, so the interface
 follows what those services need rather than a freeze date. Do not install
 `1.0.0-rc.3` from crates.io and expect this page to work: it predates the owned view,

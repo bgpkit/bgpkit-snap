@@ -2,6 +2,59 @@
 
 All notable changes to this project are documented in this file.
 
+## v0.3.0 - 2026-12-30
+
+The release that opens a snapshot with a single read, makes a clone a shared handle,
+gives the profile trie the full query surface, and adds a prefix value type.
+
+Snapshot
+
+- `Snapshot::open` and `open_with` read the 192-byte header first and then read the file
+  once straight into the aligned buffer the archives are read from, so opening holds one
+  copy of the object: a 219 MB wayback ROA object opens in about 157 ms with a 216 MB
+  peak RSS, against 229 ms and 431 MB before. `read_aligned` exposes that read,
+  `from_aligned` / `from_aligned_with` take a prebuilt aligned buffer, and `from_bytes`
+  checks the header and layout before copying.
+- a file that is not a snap object, or whose declared length disagrees with its size, is
+  refused before anything as large as the declared object is allocated; a non-regular
+  input (a pipe, a device) is read too, bounded by the declared length.
+- `Snapshot` implements `Clone`: bytes, header and section table live behind one `Arc`,
+  so a clone is a reference-count bump that shares the object and allocates nothing.
+  There is no memory-mapped path, and the docs say why.
+- `Journal::recover`, `Journal::repair` and the CLI `verify` read checkpoints once
+  through the same path; `verify` reads the file once and checks the typed layer on the
+  same buffer, so a piped input such as `/dev/stdin` works.
+
+Profile trie (breaking)
+
+- `ProfileTrie` answers the value queries `Snapshot::owned()` answers: `get_exact`,
+  `lpm`, `search`, `spm`, `cover`, `children`, `iter`, `values`, `iter_from`, plus
+  `contains_key`, `is_covered`, `is_covered_in_aggregate` and `address_counts`.
+- the value-returning `ProfileTrie` queries return `Result<_, Error>` and report a value
+  the type refuses to decode as `Error::BadValue` instead of an absent prefix, matching
+  the owned view; `get_exact`, `lpm` and `iter` changed signature.
+- `TrieSection::insert` runs the value's `canonicalize` hook, like `Writer::insert`.
+
+Value types
+
+- `bgpkit_snap::Prefix` (`snap.prefix:v1`): a canonical prefix (network address and
+  prefix length), with conversions to and from `IpNet`, `Ipv4Net` and `Ipv6Net`,
+  `Display`, `FromStr`, serde as a string, and the same accessors on `ArchivedPrefix`.
+  `ipnet::IpNet` itself cannot be archived; a value type that holds a prefix uses
+  `Prefix`.
+- the archive check rejects a `Prefix` whose length does not fit its family or whose
+  host bits are set, so an object carrying a forged value is refused at open.
+
+Docs and tests
+
+- README, `docs/usage.md` and the developer guide cover the memory model, clone sharing,
+  `Prefix` and the profile query surface; the stale "0.2.0 unreleased" notes are fixed.
+- plain `cargo test` passes without `--features derive` (the guide's `Prefix` example
+  derives rkyv manually, and feature-dependent test files are gated).
+- new tests: a counting allocator proves open peaks at one copy of the object; FIFO
+  streams, truncated and overlong files, forged `Prefix` archives, profile parity,
+  default routes and the journal error mappings.
+
 ## v0.2.0 - 2026-11-17
 
 The release that makes a journal a log over one object, and makes a value type one
