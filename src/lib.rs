@@ -1208,55 +1208,86 @@ impl<T: SnapValue> fmt::Debug for Snapshot<T> {
     }
 }
 
-/// Read a whole file into the aligned buffer the archives are read from.
+/// Read a whole file into the aligned buffer a snapshot is read from.
 ///
-/// The fixed header is read and checked first, so a file that is not a snap object, or
-/// whose declared length disagrees with its size, is refused before anything as large as
-/// the declared object is allocated. The rest is read straight into the aligned buffer
-/// (`std::fs::read` would build a `Vec` first and the reader would then copy it in), so
-/// the object is held once rather than twice.
-fn read_aligned(path: &std::path::Path) -> Result<AlignedVec, Error> {
-    let mut file = std::fs::File::open(path)?;
+/// This is the reader `Snapshot::open` and `open_with` use: the 192-byte header is read
+/// and checked first, so a file that is not a snap object, or whose declared length
+/// disagrees with its size, is refused before anything as large as the declared object is
+/// allocated; the rest is then read straight into the aligned buffer (`std::fs::read`
+/// would build a `Vec` first and the reader would then copy it in), so the object is
+/// held once rather than twice. A non-regular input (a pipe, a device) is read too,
+/// bounded by the declared length.
+///
+/// `Snapshot::from_aligned` takes the result without copying it again. A tool that wants
+/// the container checks and the typed check over one read of the file reads with this,
+/// runs [`verify_bytes`] and [`recorded_counts`] on it, and hands it to `from_aligned`.
+///
+/// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// use bgpkit_snap::{read_aligned, verify_bytes};
+/// # let dir = std::env::temp_dir().join(format!("snap-read-aligned-{}", std::process::id()));
+/// # std::fs::create_dir_all(&dir)?;
+/// # let path = dir.join("t.snap");
+/// # let mut w: bgpkit_snap::Writer<u32> = bgpkit_snap::Writer::new();
+/// # w.insert("10.0.0.0/8".parse()?, 1)?;
+/// # w.finish_to(&path, &bgpkit_snap::Opts::now())?;
+/// let bytes = read_aligned(&path)?;
+/// let header = verify_bytes(&bytes)?;
+/// # let _ = header;
+/// # std::fs::remove_dir_all(&dir).ok();
+/// # Ok(())
+/// # }
+/// ```
+pub fn read_aligned(path: impl AsRef<std::path::Path>) -> Result<AlignedVec, Error> {
+    let mut file = std::fs::File::open(path.as_ref())?;
     let mut head = [0u8; HEADER_LEN];
     let got = read_up_to(&mut file, &mut head)?;
     let header = Header::parse(&head[..got])?;
 
+    let declared = usize::try_from(header.file_len)
+        .map_err(|_| Error::BadHeader("file length does not fit this platform"))?;
     let regular_len = file
         .metadata()
         .ok()
         .filter(|m| m.file_type().is_file())
         .map(|m| m.len());
-    let mut aligned = match regular_len {
-        Some(actual) if actual == header.file_len => {
-            // the declared length is what the buffer will hold; a crafted header cannot
-            // ask for more than an aligned buffer can address
-            if header.file_len > AlignedVec::<16>::MAX_CAPACITY as u64 {
-                return Err(Error::BadHeader(
-                    "file length is larger than this reader can hold",
-                ));
-            }
-            let mut aligned = AlignedVec::with_capacity(header.file_len as usize);
-            aligned.extend_from_slice(&head[..got]);
-            aligned
-        }
-        Some(actual) => {
+    if let Some(actual) = regular_len {
+        if actual != header.file_len {
             // the declared length and the size on disk disagree; the reader refuses the
             // object either way, and refusing here does not allocate the declared size
             // first
             return Err(Error::Truncated {
-                need: usize::try_from(header.file_len).unwrap_or(usize::MAX),
+                need: declared,
                 have: usize::try_from(actual).unwrap_or(usize::MAX),
             });
         }
-        None => {
-            // not a regular file (a pipe, a device): its size says nothing, so the
-            // buffer grows as the bytes arrive
-            let mut aligned = AlignedVec::new();
-            aligned.extend_from_slice(&head[..got]);
-            aligned
-        }
+    }
+    // a table the header itself says cannot fit is refused before the size it claims is
+    // allocated
+    header.check_layout(declared)?;
+    if declared > AlignedVec::<16>::MAX_CAPACITY {
+        return Err(Error::BadHeader(
+            "file length is larger than this reader can hold",
+        ));
+    }
+
+    let mut aligned = if regular_len.is_some() {
+        AlignedVec::with_capacity(declared)
+    } else {
+        AlignedVec::new()
     };
-    aligned.extend_from_reader(&mut file)?;
+    aligned.extend_from_slice(&head[..got]);
+
+    // never read past one byte over the declared length: a growing file or a stream
+    // cannot make this buffer grow without bound
+    let extra = declared.saturating_add(1).saturating_sub(got);
+    aligned.extend_from_reader(&mut (&mut file).take(extra as u64))?;
+    if aligned.len() > declared {
+        return Err(Error::Truncated {
+            need: declared,
+            have: aligned.len(),
+        });
+    }
     Ok(aligned)
 }
 

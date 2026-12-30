@@ -213,6 +213,11 @@ where
         decode_all(self.tries().iter())
     }
 
+    /// The values alone, IPv4 first then IPv6. Materialised, like `iter`.
+    pub fn values(&self) -> Result<Vec<U>, Error> {
+        self.tries().values().map(decode).collect()
+    }
+
     /// Every entry at or after `prefix` in trie order, within `prefix`'s family.
     pub fn iter_from(&self, prefix: IpNet, inclusive: bool) -> Result<Vec<(IpNet, U)>, Error> {
         decode_all(self.tries().iter_from(prefix, inclusive))

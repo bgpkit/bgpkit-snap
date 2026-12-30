@@ -669,3 +669,40 @@ fn a_journal_reports_the_next_sequence() {
     );
     std::fs::remove_dir_all(&d).ok();
 }
+
+#[test]
+fn repair_reports_a_foreign_tree_before_validating_the_body() {
+    // the tree check is a header claim and used to run before the body was validated;
+    // opening through `Snapshot::open_with` must not reorder it, or a foreign checkpoint
+    // that also carries an unknown required section would report the section instead
+    use bgpkit_snap::journal::{Journal, PayloadSection};
+
+    let d = dir("repair-foreign-tree");
+    let tree = TreeId::from_name("owner");
+    let other = TreeId::from_name("other");
+    {
+        let mut j: Journal<V> = Journal::options(&d)
+            .start(tree)
+            .payload(PayloadSection {
+                id: SECTION,
+                kind: *b"PAY\0",
+                required: true,
+            })
+            .open()
+            .unwrap();
+        j.insert("10.0.0.0/8".parse().unwrap(), V(1)).unwrap();
+        j.checkpoint(&Opts::now()).unwrap();
+    }
+    std::fs::remove_file(d.join("state.json")).unwrap();
+
+    let err = match Journal::<V>::repair(&d, other, None) {
+        Ok(_) => panic!("a checkpoint from another tree must be refused"),
+        Err(e) => e,
+    };
+    assert!(
+        matches!(err, bgpkit_snap::Error::BadRecord(m) if m.contains("another tree")),
+        "a foreign checkpoint must be reported as foreign, got {err}"
+    );
+    assert!(!d.join("state.json").exists());
+    std::fs::remove_dir_all(&d).ok();
+}

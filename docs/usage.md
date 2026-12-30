@@ -172,12 +172,14 @@ object in memory and its peak is roughly the file size (there is no second buffe
 whole object is validated during `open` (header, layout, section table, content id, and
 both trie archives), so lookups afterwards never touch the disk and never re-validate.
 `from_bytes` copies the caller's slice into that aligned buffer; `from_aligned` takes an
-already aligned `AlignedVec` without copying.
+already aligned `AlignedVec` without copying, and `read_aligned` performs the same single
+read on a path and returns that buffer (for a tool that runs `verify_bytes` and
+`recorded_counts` itself before handing it to `from_aligned`).
 
-`Snapshot` is an immutable handle and `Clone` is O(1): a clone shares the same bytes
-behind one reference count instead of copying the object, and it shares the header and
-section table too (a few hundred bytes). Clone it to share one object across threads or
-tasks, or keep it in an `Arc` when readers swap the whole `Snapshot` for a newer object:
+`Snapshot` is an immutable handle and `Clone` is O(1): a clone shares the same bytes,
+header and section table behind one reference count instead of copying the object, so it
+allocates nothing. Clone it to share one object across threads or tasks, or keep it in an
+`Arc` when readers swap the whole `Snapshot` for a newer object:
 
 ```rust
 let shared: Snapshot<PeerCount> = snap.clone();
@@ -226,11 +228,11 @@ let (prefix, first) = seen.lpm("10.1.2.3/32".parse()?)?.expect("10.1.2.3 is cove
 
 The same queries as the main trie are there: `len`, `get_exact`, `contains_key`, `lpm`,
 `search`, `spm`, `is_covered`, `is_covered_in_aggregate`, `cover`, `children`, `iter`,
-`iter_from` and `address_counts`. The value-returning ones return `Result` with the same
-conventions as `Snapshot::owned()` (a value that is present but cannot be decoded is
-`Error::BadValue`, never an absent entry); the bool and count queries cannot fail. Both
-views run the same implementation, so the answers match. The body records the value type
-id, so reading a section as the wrong type is `ConfigMismatch` instead of a
+`values`, `iter_from` and `address_counts`. The value-returning ones return `Result` with
+the same conventions as `Snapshot::owned()` (a value that is present but cannot be
+decoded is `Error::BadValue`, never an absent entry); the bool and count queries cannot
+fail. Both views run the same implementation, so the answers match. The body records the
+value type id, so reading a section as the wrong type is `ConfigMismatch` instead of a
 reinterpretation of its bytes.
 
 ## Verification

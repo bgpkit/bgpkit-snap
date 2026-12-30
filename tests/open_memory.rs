@@ -9,6 +9,9 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use bgpkit_snap::header::HEADER_LEN;
+use bgpkit_snap::Header;
+
 struct Counting;
 
 static CURRENT: AtomicUsize = AtomicUsize::new(0);
@@ -131,6 +134,52 @@ fn opening_a_snapshot_holds_one_copy_of_the_object() {
     assert!(
         growth < 4096,
         "from_bytes allocated {growth} bytes before it refused a non-object slice"
+    );
+
+    // a valid header whose declared length disagrees with the file on disk is refused
+    // before the declared size is allocated
+    let bytes = std::fs::read(&path).unwrap();
+    let cut = bytes.len() - 10;
+    let short = dir.join("short.snap");
+    std::fs::write(&short, &bytes[..cut]).unwrap();
+    let (refused, growth) = peak_growth(|| bgpkit_snap::Snapshot::<V>::open(&short));
+    assert!(
+        matches!(refused, Err(bgpkit_snap::Error::Truncated { .. })),
+        "a file shorter than its header claims is truncated"
+    );
+    assert!(
+        growth < 4096,
+        "a truncated file allocated {growth} bytes before it was refused"
+    );
+
+    // the same through `from_bytes`: the header and layout are checked before the copy
+    let (refused, growth) = peak_growth(|| bgpkit_snap::Snapshot::<V>::from_bytes(&bytes[..cut]));
+    assert!(
+        matches!(refused, Err(bgpkit_snap::Error::Truncated { .. })),
+        "a slice shorter than its header claims is truncated"
+    );
+    assert!(
+        growth < 4096,
+        "from_bytes allocated {growth} bytes before it refused a truncated slice"
+    );
+
+    // a header whose table could not fit the file is refused before its declared size
+    // is allocated: same file length, same crc, a table that disagrees with its count
+    let mut broken = Header::parse(&bytes[..HEADER_LEN]).unwrap();
+    broken.section_count = 0;
+    broken.section_table_len = 64;
+    let mut bogus = broken.encode().to_vec();
+    bogus.extend_from_slice(&bytes[HEADER_LEN..]);
+    let bogus_path = dir.join("bogus-table.snap");
+    std::fs::write(&bogus_path, &bogus).unwrap();
+    let (refused, growth) = peak_growth(|| bgpkit_snap::Snapshot::<V>::open(&bogus_path));
+    assert!(
+        matches!(refused, Err(bgpkit_snap::Error::BadHeader(_))),
+        "a table that disagrees with its count is a bad header: {refused:?}"
+    );
+    assert!(
+        growth < 4096,
+        "a bogus-layout file allocated {growth} bytes before it was refused"
     );
 
     std::fs::remove_dir_all(&dir).ok();

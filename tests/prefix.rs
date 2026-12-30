@@ -314,6 +314,23 @@ fn an_archived_prefix_that_is_not_canonical_is_refused() {
         rkyv::access::<ArchivedPrefix, rkyv::rancor::Error>(&v6_host_bits).is_err(),
         "an IPv6 prefix with host bits set must be refused"
     );
+
+    // prefix length 0 still requires the all-zero network address
+    let mut v4_default = archived("0.0.0.0/0");
+    let v4_addr_at = diff_at("0.0.0.0/32", "0.0.0.1/32");
+    v4_default[v4_addr_at] = 1;
+    assert!(
+        rkyv::access::<ArchivedPrefix, rkyv::rancor::Error>(&v4_default).is_err(),
+        "a /0 with a nonzero address must be refused"
+    );
+
+    let mut v6_default = archived("::/0");
+    let v6_addr_at = diff_at("::/128", "::1/128");
+    v6_default[v6_addr_at] = 1;
+    assert!(
+        rkyv::access::<ArchivedPrefix, rkyv::rancor::Error>(&v6_default).is_err(),
+        "an IPv6 /0 with a nonzero address must be refused"
+    );
 }
 
 #[test]

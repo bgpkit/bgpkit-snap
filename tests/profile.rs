@@ -321,6 +321,7 @@ fn a_profile_trie_answers_every_query_the_main_trie_answers() {
     }
 
     assert_eq!(main.iter().unwrap(), side.iter().unwrap(), "iter");
+    assert_eq!(main.values().unwrap(), side.values().unwrap(), "values");
     assert_eq!(main.len(), side.len());
     assert_eq!(snap.len(), side.len());
     assert_eq!(snap.address_counts(), side.address_counts());
@@ -443,6 +444,7 @@ fn a_value_the_type_refuses_is_an_error_not_a_missing_entry() {
         ("10.0.0.0/8", Flaky(1)),
         ("10.1.0.0/16", Flaky(0)),
         ("10.2.0.0/16", Flaky(2)),
+        ("192.0.2.0/24", Flaky(0)),
     ];
     let mut w: Writer<Flaky> = Writer::new();
     let mut section = TrieSection::<Flaky>::new();
@@ -471,7 +473,7 @@ fn a_value_the_type_refuses_is_an_error_not_a_missing_entry() {
     let main = snap.owned();
 
     // the entry is present, whatever its value cannot do
-    assert_eq!(side.len(), 3);
+    assert_eq!(side.len(), 4);
     assert!(side.contains_key("10.1.0.0/16".parse().unwrap()));
     assert!(snap.contains_key("10.1.0.0/16".parse().unwrap()));
 
@@ -496,10 +498,12 @@ fn a_value_the_type_refuses_is_an_error_not_a_missing_entry() {
         Err(bgpkit_snap::Error::BadValue)
     ));
     assert!(matches!(side.iter(), Err(bgpkit_snap::Error::BadValue)));
+    assert!(matches!(side.values(), Err(bgpkit_snap::Error::BadValue)));
     assert!(matches!(
         side.iter_from("10.0.0.0/8".parse().unwrap(), true),
         Err(bgpkit_snap::Error::BadValue)
     ));
+    assert!(matches!(main.values(), Err(bgpkit_snap::Error::BadValue)));
 
     // the shortest-prefix match is the /8, which decodes: both views return it
     assert_eq!(side.spm(probe).unwrap(), main.spm(probe).unwrap());
@@ -507,6 +511,16 @@ fn a_value_the_type_refuses_is_an_error_not_a_missing_entry() {
         side.spm(probe).unwrap(),
         Some(("10.0.0.0/8".parse().unwrap(), Flaky(1)))
     );
+    // and when the shortest covering prefix is the refusing entry, `spm` fails too
+    let refused_spm: ipnet::IpNet = "192.0.2.128/25".parse().unwrap();
+    assert!(matches!(
+        side.spm(refused_spm),
+        Err(bgpkit_snap::Error::BadValue)
+    ));
+    assert!(matches!(
+        main.spm(refused_spm),
+        Err(bgpkit_snap::Error::BadValue)
+    ));
     // and an entry that decodes is answered by both views
     assert_eq!(
         side.get_exact("10.2.0.0/16".parse().unwrap()).unwrap(),

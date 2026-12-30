@@ -1126,23 +1126,28 @@ where
             return Err(Error::BadOpts("there is no checkpoint to repair from"));
         };
         let path = dir.join(file);
+        // the tree check is a header claim, so read only the 192-byte header for it: a
+        // checkpoint from another tree is reported as such even when its body would fail
+        // validation too (the order this had before it opened through `open_with`)
+        let (generation, base) = {
+            let header = peek_header(&path).map_err(|e| match e {
+                Error::Io(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    Error::BadRecord("the newest checkpoint named on disk is gone")
+                }
+                other => other,
+            })?;
+            match header.stream() {
+                Some(s) if s.tree_id == tree_id => (s.generation, s.base_seq),
+                _ => return Err(Error::BadRecord("the checkpoint belongs to another tree")),
+            }
+        };
         struct KnownPayload(Option<u16>);
         impl crate::Validator for KnownPayload {
             fn knows(&self, entry: &crate::Entry) -> bool {
                 Some(entry.id) == self.0
             }
         }
-        let snapshot = Snapshot::<T>::open_with(&path, &KnownPayload(payload.map(|p| p.id)))
-            .map_err(|e| match e {
-                Error::Io(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                    Error::BadRecord("the newest checkpoint named on disk is gone")
-                }
-                other => other,
-            })?;
-        let (generation, base) = match snapshot.header().stream() {
-            Some(s) if s.tree_id == tree_id => (s.generation, s.base_seq),
-            _ => return Err(Error::BadRecord("the checkpoint belongs to another tree")),
-        };
+        let snapshot = Snapshot::<T>::open_with(&path, &KnownPayload(payload.map(|p| p.id)))?;
 
         // the state written below must describe the object that exists, not the
         // configuration the caller happened to pass. Comparing every non-family
@@ -1645,15 +1650,31 @@ fn prefix_from_fields(family: u8, len: u8, addr: &[u8; 16]) -> Option<IpNet> {
     }
 }
 
-/// The durable commit record: what the journal promises survives a crash, plus what
-/// the directory was written as, so a reopen with another value type or payload is
-/// refused instead of silently reinterpreted.
+/// Parse the 192-byte header of an object on disk without reading its body.
+fn peek_header(path: &Path) -> Result<crate::Header, Error> {
+    let mut file = File::open(path)?;
+    let mut head = [0u8; crate::HEADER_LEN];
+    let mut got = 0;
+    while got < head.len() {
+        match file.read(&mut head[got..]) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(Error::Io(e)),
+        }
+    }
+    crate::Header::parse(&head[..got])
+}
+
 /// The value type a journal directory records, for a tool that has to choose a `T`
 /// before it can open one. `None` when the directory holds no journal yet.
 pub fn recorded_type_id(dir: impl AsRef<Path>) -> Result<Option<String>, Error> {
     Ok(read_state(dir.as_ref())?.and_then(|s| s.type_id))
 }
 
+/// The durable commit record: what the journal promises survives a crash, plus what
+/// the directory was written as, so a reopen with another value type or payload is
+/// refused instead of silently reinterpreted.
 struct State {
     next_seq: u64,
     generation: [u8; 16],
