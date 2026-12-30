@@ -136,6 +136,57 @@ fn opening_a_snapshot_holds_one_copy_of_the_object() {
         "from_bytes allocated {growth} bytes before it refused a non-object slice"
     );
 
+    // a non-regular stream is not preallocated at its declared size, and a declared
+    // length too large for an aligned buffer is a bad header
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::process::Command;
+
+        let fifo = dir.join("stream.fifo");
+        let made = Command::new("mkfifo").arg(&fifo).status().expect("mkfifo");
+        assert!(made.success());
+
+        let mut head = Header::parse(&std::fs::read(&path).unwrap()[..HEADER_LEN]).unwrap();
+        head.section_count = 0;
+        head.section_table_len = 0;
+        head.file_len = 16 << 20;
+        let raw = head.encode().to_vec();
+        let path = fifo.clone();
+        let writer = std::thread::spawn(move || {
+            let mut f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            f.write_all(&raw).unwrap();
+        });
+        let (refused, growth) = peak_growth(|| bgpkit_snap::read_aligned(&fifo));
+        writer.join().unwrap();
+        assert!(
+            matches!(refused, Err(bgpkit_snap::Error::Truncated { .. })),
+            "a stream claiming 16 MiB that ends after its header is truncated: {refused:?}"
+        );
+        assert!(
+            growth < 4096,
+            "a short stream claiming 16 MiB allocated {growth} bytes"
+        );
+
+        head.file_len = u64::MAX;
+        let raw = head.encode().to_vec();
+        let path = fifo.clone();
+        let writer = std::thread::spawn(move || {
+            let mut f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            f.write_all(&raw).unwrap();
+        });
+        let (refused, growth) = peak_growth(|| bgpkit_snap::read_aligned(&fifo));
+        writer.join().unwrap();
+        assert!(
+            matches!(refused, Err(bgpkit_snap::Error::BadHeader(_))),
+            "a declared length beyond an aligned buffer is a bad header: {refused:?}"
+        );
+        assert!(
+            growth < 4096,
+            "a huge declared length allocated {growth} bytes before it was refused"
+        );
+    }
+
     // a valid header whose declared length disagrees with the file on disk is refused
     // before the declared size is allocated
     let bytes = std::fs::read(&path).unwrap();
