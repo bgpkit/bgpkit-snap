@@ -1,6 +1,6 @@
 # bgpkit-snap: developer guide
 
-Status: 0.1.0, pre-stable. The API will change between minor versions: this is a
+Status: 0.2.0, pre-stable. The API will change between minor versions: this is a
 format and a library that real services have not yet leaned on, so the interface
 follows what those services need rather than a freeze date. Do not install
 `1.0.0-rc.3` from crates.io and expect this page to work: it predates the owned view,
@@ -75,6 +75,43 @@ that matters, sort in the hook.
 as `u64` fails instead of returning nonsense. It is at most 31 bytes of printable
 ASCII with no space, quote or backslash, and it cannot be empty; keep it stable and
 versioned, because it is the only thing that names the meaning of the bytes.
+
+Keys and query arguments are `ipnet::IpNet`, which needs no archive support: a trie
+stores its topology, not its keys. Values are archived, so a field of a value type must
+be archiveable too, and `ipnet::IpNet` is not (`ipnet` 2.12 has no `rkyv` feature). To
+keep a prefix inside a value, use `bgpkit_snap::Prefix`: the network address and the
+prefix length, with conversions to and from `IpNet`, `Ipv4Net` and `Ipv6Net`, `serde` as
+`"10.0.0.0/8"`, and `SnapValue` as `snap.prefix:v1`.
+
+```rust
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+use bgpkit_snap::{ipnet::IpNet, Prefix, SnapValue};
+
+#[derive(Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+struct Roa {
+    prefix: Prefix,
+    max_len: u8,
+}
+
+impl SnapValue for Roa {
+    const TYPE_ID: &str = "example.roa:v1";
+}
+
+let roa = Roa { prefix: Prefix::from("10.1.0.0/16".parse::<IpNet>()?), max_len: 24 };
+assert_eq!(roa.prefix.to_ipnet(), "10.1.0.0/16".parse::<IpNet>()?);
+# Ok(())
+# }
+```
+
+(With the `derive` feature the same type is `#[snap_value("example.roa:v1")]`, with no
+`rkyv` derives or `rkyv` dependency of its own.)
+
+`Prefix` is canonical: host bits are cleared on the way in (`10.1.2.3/8` becomes
+`10.0.0.0/8`), `Prefix::new(addr, len)` refuses a length that does not fit the family,
+and the archive check enforces the same rule (host bits zero, length fits the family),
+so an object whose value claims an IPv4 `/33` or `10.1.2.3/8` is refused when it is
+opened. The archived value carries the same accessors (`addr`, `prefix_len`, `to_ipnet`,
+...), so a zero-copy query on `Snapshot<Prefix>` answers without deserializing.
 
 ## Write and read
 
@@ -550,10 +587,12 @@ Host: a 16-thread x86-64 dev box, Rust 1.88 release build, page cache warm, one
 thread, values in memory. Treat these as orders of magnitude, not as your numbers.
 
 From the ROA index used by wayback (1,172,951 prefixes, values of a few hundred
-bytes): 219,462,112 bytes on disk, open 365 ms, 100k longest-prefix lookups in
-2.1 ms. From a per-peer RIB index (1,200,000 prefixes, `u64` values):
-11,034,048 bytes, write 102 ms, open 8 ms, 1000 lookups under 1 ms. A journal run
-at the same scale wrote 1.17M records in 1.3 s, recovered in 0.5-0.75 s, and
+bytes): 219,462,112 bytes on disk, open 155 ms, 100k longest-prefix lookups in
+2.1 ms. Opening holds one copy of the object (peak RSS 216 MB for that 219 MB object;
+it was 431 MB when `open` read the file into a `Vec` first), and a `Snapshot` clone is
+a reference-count bump rather than a copy. From a per-peer RIB index (1,200,000 prefixes,
+`u64` values): 11,034,048 bytes, write 102 ms, open 8 ms, 1000 lookups under 1 ms. A
+journal run at the same scale wrote 1.17M records in 1.3 s, recovered in 0.5-0.75 s, and
 checkpointed in 2.4-2.6 s.
 
 ## What it is not

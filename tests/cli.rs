@@ -336,3 +336,47 @@ fn a_failed_build_leaves_no_temporary_object() {
     assert!(leftovers.is_empty(), "left behind {leftovers:?}");
     std::fs::remove_dir_all(&d).ok();
 }
+
+#[cfg(unix)]
+#[test]
+fn verify_reads_an_object_from_a_pipe_once() {
+    // `verify` once read the path twice (container layer, then typed layer), which breaks
+    // a non-seekable input such as /dev/stdin: the second open sees an empty pipe
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let d = dir("verify-stdin");
+    let out = d.join("out.snap");
+    let built = Command::new(bin())
+        .arg("build")
+        .arg(input(&d))
+        .arg("--out")
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "build failed: {}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let bytes = std::fs::read(&out).unwrap();
+
+    let mut child = Command::new(bin())
+        .arg("verify")
+        .arg("/dev/stdin")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(&bytes).unwrap();
+    let verified = child.wait_with_output().unwrap();
+    assert!(
+        verified.status.success(),
+        "verify on a pipe failed: {}",
+        String::from_utf8_lossy(&verified.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&verified.stdout);
+    assert!(stdout.contains("ok: 8 entries"), "got {stdout}");
+    std::fs::remove_dir_all(&d).ok();
+}

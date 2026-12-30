@@ -638,16 +638,10 @@ where
             .filter(|s| s.checkpoint.is_none())
             .and_then(|s| s.base.clone())
         {
-            let raw = match std::fs::read(&path) {
-                Ok(raw) => raw,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    return Err(Error::BaseLost(format!(
-                        "the object this journal was attached to is gone: {path}"
-                    )))
-                }
-                Err(e) => return Err(Error::Io(e)),
-            };
-            let snap: Snapshot<T> = Snapshot::from_bytes(&raw).map_err(|e| match e {
+            let snap: Snapshot<T> = Snapshot::open(&path).map_err(|e| match e {
+                Error::Io(err) if err.kind() == std::io::ErrorKind::NotFound => Error::BaseLost(
+                    format!("the object this journal was attached to is gone: {path}"),
+                ),
                 // a base that no longer verifies was replaced under the journal
                 Error::ContentId => Error::BaseLost(format!(
                     "the object at {path} is not the one this journal was attached to"
@@ -689,15 +683,6 @@ where
 
         if let Some((base, file)) = state.as_ref().and_then(|s| s.checkpoint.clone()) {
             let path = self.dir.join(&file);
-            let raw = std::fs::read(&path).map_err(|e| match e.kind() {
-                // a missing checkpoint is a state problem the caller can repair
-                std::io::ErrorKind::NotFound => {
-                    Error::BadRecord("checkpoint named by state.json is missing")
-                }
-                // permission, a directory in its place, a broken mount: report what
-                // the file system said rather than guessing at its meaning
-                _ => Error::Io(e),
-            })?;
             struct KnownPayload(Option<u16>);
             impl crate::Validator for KnownPayload {
                 fn knows(&self, entry: &crate::Entry) -> bool {
@@ -705,8 +690,14 @@ where
                 }
             }
             let snap: Snapshot<T> =
-                match Snapshot::from_bytes_with(&raw, &KnownPayload(self.payload.map(|p| p.id))) {
+                match Snapshot::open_with(&path, &KnownPayload(self.payload.map(|p| p.id))) {
                     Ok(snap) => snap,
+                    // a missing checkpoint is a state problem the caller can repair
+                    Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                        return Err(Error::BadRecord(
+                            "checkpoint named by state.json is missing",
+                        ));
+                    }
                     // a checkpoint opened under another payload configuration is the
                     // mistake that costs the arena, so name it in the journal's terms
                     Err(Error::UnknownRequiredSection(id)) => {
@@ -715,6 +706,8 @@ where
                              not opened with; reopen it with that PayloadSection"
                         )));
                     }
+                    // permission, a directory in its place, a broken mount: report what
+                    // the file system said rather than guessing at its meaning
                     Err(e) => return Err(e),
                 };
             match snap.header().stream() {
@@ -1132,27 +1125,32 @@ where
         let Some((_, file)) = candidates.last() else {
             return Err(Error::BadOpts("there is no checkpoint to repair from"));
         };
-        let raw = std::fs::read(dir.join(file)).map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => {
+        let path = dir.join(file);
+        // one read, in the order the single-file path had: the header's tree id is
+        // checked before the body is validated, so a foreign checkpoint is reported as
+        // foreign even when its body would fail validation too, and the same alignment
+        // buffer is handed to the typed check without reopening the path
+        let aligned = crate::read_aligned(&path).map_err(|e| match e {
+            Error::Io(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 Error::BadRecord("the newest checkpoint named on disk is gone")
             }
-            _ => Error::Io(e),
+            other => other,
         })?;
-
+        let (generation, base) = {
+            let header = crate::Header::parse(&aligned)?;
+            match header.stream() {
+                Some(s) if s.tree_id == tree_id => (s.generation, s.base_seq),
+                _ => return Err(Error::BadRecord("the checkpoint belongs to another tree")),
+            }
+        };
         struct KnownPayload(Option<u16>);
         impl crate::Validator for KnownPayload {
             fn knows(&self, entry: &crate::Entry) -> bool {
                 Some(entry.id) == self.0
             }
         }
-        let (generation, base) = {
-            let header = crate::Header::parse(&raw)?;
-            match header.stream() {
-                Some(s) if s.tree_id == tree_id => (s.generation, s.base_seq),
-                _ => return Err(Error::BadRecord("the checkpoint belongs to another tree")),
-            }
-        };
-        let snapshot = Snapshot::<T>::from_bytes_with(&raw, &KnownPayload(payload.map(|p| p.id)))?;
+        let snapshot =
+            Snapshot::<T>::from_aligned_with(aligned, &KnownPayload(payload.map(|p| p.id)))?;
 
         // the state written below must describe the object that exists, not the
         // configuration the caller happened to pass. Comparing every non-family
@@ -1655,15 +1653,15 @@ fn prefix_from_fields(family: u8, len: u8, addr: &[u8; 16]) -> Option<IpNet> {
     }
 }
 
-/// The durable commit record: what the journal promises survives a crash, plus what
-/// the directory was written as, so a reopen with another value type or payload is
-/// refused instead of silently reinterpreted.
 /// The value type a journal directory records, for a tool that has to choose a `T`
 /// before it can open one. `None` when the directory holds no journal yet.
 pub fn recorded_type_id(dir: impl AsRef<Path>) -> Result<Option<String>, Error> {
     Ok(read_state(dir.as_ref())?.and_then(|s| s.type_id))
 }
 
+/// The durable commit record: what the journal promises survives a crash, plus what
+/// the directory was written as, so a reopen with another value type or payload is
+/// refused instead of silently reinterpreted.
 struct State {
     next_seq: u64,
     generation: [u8; 16],

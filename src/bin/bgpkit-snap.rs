@@ -308,16 +308,20 @@ fn info(file: &str, json: bool) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn verify(file: &str, json: bool) -> Result<(), Box<dyn std::error::Error>> {
-    let raw = std::fs::read(file)?;
+    // one read of the file: the container layer runs on the aligned bytes, and the typed
+    // layer opens the same buffer without copying it or reopening the path (which would
+    // fail for a pipe and could mix two versions of a file being replaced)
+    let raw = bgpkit_snap::read_aligned(file)?;
     // container level: header, layout, table, content id. Needs no value type.
     let header = bgpkit_snap::verify_bytes(&raw)?;
+    let recorded = bgpkit_snap::recorded_counts(&raw)?;
     let typed = ValueType::from_type_id(&header.type_id_str());
     let entries = match typed {
-        Some(ValueType::U8) => Some(Snapshot::<u8>::from_bytes(&raw)?.len()),
-        Some(ValueType::U16) => Some(Snapshot::<u16>::from_bytes(&raw)?.len()),
-        Some(ValueType::U32) => Some(Snapshot::<u32>::from_bytes(&raw)?.len()),
-        Some(ValueType::U64) => Some(Snapshot::<u64>::from_bytes(&raw)?.len()),
-        Some(ValueType::U128) => Some(Snapshot::<u128>::from_bytes(&raw)?.len()),
+        Some(ValueType::U8) => Some(Snapshot::<u8>::from_aligned(raw)?.len()),
+        Some(ValueType::U16) => Some(Snapshot::<u16>::from_aligned(raw)?.len()),
+        Some(ValueType::U32) => Some(Snapshot::<u32>::from_aligned(raw)?.len()),
+        Some(ValueType::U64) => Some(Snapshot::<u64>::from_aligned(raw)?.len()),
+        Some(ValueType::U128) => Some(Snapshot::<u128>::from_aligned(raw)?.len()),
         None => None,
     };
     if json {
@@ -333,7 +337,7 @@ fn verify(file: &str, json: bool) -> Result<(), Box<dyn std::error::Error>> {
         );
         return Ok(());
     }
-    if let (Some(decoded), Some(recorded)) = (entries, bgpkit_snap::recorded_counts(&raw)?) {
+    if let (Some(decoded), Some(recorded)) = (entries, recorded) {
         if decoded as u64 != recorded.entries {
             return Err(std::io::Error::other(format!(
                 "the body holds {decoded} entries, the object records {}",

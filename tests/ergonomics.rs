@@ -669,3 +669,206 @@ fn a_journal_reports_the_next_sequence() {
     );
     std::fs::remove_dir_all(&d).ok();
 }
+
+#[test]
+fn repair_reports_a_foreign_tree_before_validating_the_body() {
+    // the tree check is a header claim and used to run before the body was validated;
+    // opening through `Snapshot::open_with` must not reorder it, or a foreign checkpoint
+    // that also carries an unknown required section would report the section instead
+    use bgpkit_snap::journal::{Journal, PayloadSection};
+
+    let d = dir("repair-foreign-tree");
+    let tree = TreeId::from_name("owner");
+    let other = TreeId::from_name("other");
+    {
+        let mut j: Journal<V> = Journal::options(&d)
+            .start(tree)
+            .payload(PayloadSection {
+                id: SECTION,
+                kind: *b"PAY\0",
+                required: true,
+            })
+            .open()
+            .unwrap();
+        j.insert("10.0.0.0/8".parse().unwrap(), V(1)).unwrap();
+        j.checkpoint(&Opts::now()).unwrap();
+    }
+    std::fs::remove_file(d.join("state.json")).unwrap();
+
+    let err = match Journal::<V>::repair(&d, other, None) {
+        Ok(_) => panic!("a checkpoint from another tree must be refused"),
+        Err(e) => e,
+    };
+    assert!(
+        matches!(err, bgpkit_snap::Error::BadRecord(m) if m.contains("another tree")),
+        "a foreign checkpoint must be reported as foreign, got {err}"
+    );
+    assert!(!d.join("state.json").exists());
+    std::fs::remove_dir_all(&d).ok();
+}
+
+#[test]
+fn recover_reports_the_base_and_payload_refusals() {
+    use bgpkit_snap::journal::{Journal, PayloadSection};
+
+    // a base that is gone is BaseLost, not a plain io error
+    let d = dir("recover-base-lost");
+    let base = d.join("base.snap");
+    let log = d.join("log");
+    {
+        let mut w: Writer<V> = Writer::new();
+        w.insert("10.0.0.0/8".parse().unwrap(), V(1)).unwrap();
+        w.finish_to(&base, &Opts::now()).unwrap();
+        let mut j: Journal<V> = Journal::attach(&base, &log).unwrap();
+        j.insert("192.0.2.0/24".parse().unwrap(), V(2)).unwrap();
+        j.sync().unwrap();
+    }
+    std::fs::remove_file(&base).unwrap();
+    let err = match Journal::<V>::open(&log) {
+        Ok(_) => panic!("a journal without its base must not open"),
+        Err(e) => e,
+    };
+    assert!(matches!(err, bgpkit_snap::Error::BaseLost(_)), "got {err}");
+    assert!(format!("{err}").contains("gone"), "got {err}");
+
+    // a base that was replaced by another object is BaseLost, not adopted
+    let d = dir("recover-base-replaced");
+    let base = d.join("base.snap");
+    let log = d.join("log");
+    {
+        let mut w: Writer<V> = Writer::new();
+        w.insert("10.0.0.0/8".parse().unwrap(), V(1)).unwrap();
+        w.finish_to(&base, &Opts::now()).unwrap();
+        let mut j: Journal<V> = Journal::attach(&base, &log).unwrap();
+        j.insert("192.0.2.0/24".parse().unwrap(), V(2)).unwrap();
+        j.sync().unwrap();
+    }
+    {
+        let mut w: Writer<V> = Writer::new();
+        w.insert("172.16.0.0/12".parse().unwrap(), V(9)).unwrap();
+        w.finish_to(&base, &Opts::now()).unwrap();
+    }
+    let err = match Journal::<V>::open(&log) {
+        Ok(_) => panic!("a replaced base must not be adopted"),
+        Err(e) => e,
+    };
+    assert!(matches!(err, bgpkit_snap::Error::BaseLost(_)), "got {err}");
+    assert!(format!("{err}").contains("not the one"), "got {err}");
+
+    // a checkpoint that carries a required payload cannot be reopened without it
+    let d = dir("recover-required-payload");
+    let tree = TreeId::from_name("required-payload");
+    {
+        let mut j: Journal<V> = Journal::options(&d)
+            .start(tree)
+            .payload(PayloadSection {
+                id: SECTION,
+                kind: *b"PAY\0",
+                required: true,
+            })
+            .open()
+            .unwrap();
+        j.insert("10.0.0.0/8".parse().unwrap(), V(1)).unwrap();
+        j.checkpoint(&Opts::now()).unwrap();
+    }
+    let err = match Journal::<V>::open(&d) {
+        Ok(_) => panic!("a required payload must not be dropped on reopen"),
+        Err(e) => e,
+    };
+    assert!(
+        matches!(err, bgpkit_snap::Error::ConfigMismatch(_)),
+        "got {err}"
+    );
+    assert!(format!("{err}").contains("payload section 16"), "got {err}");
+
+    // and if the state file does not record the payload (an older state, or one edited
+    // to forget it), the checkpoint's own required section is what refuses the reopen
+    let state_path = d.join("state.json");
+    let mut state: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
+    state.as_object_mut().unwrap().remove("payload");
+    std::fs::write(&state_path, serde_json::to_string(&state).unwrap()).unwrap();
+    let err = match Journal::<V>::open(&d) {
+        Ok(_) => panic!("the checkpoint's required section must refuse the reopen"),
+        Err(e) => e,
+    };
+    assert!(
+        matches!(err, bgpkit_snap::Error::ConfigMismatch(_)),
+        "got {err}"
+    );
+    assert!(format!("{err}").contains("not opened with"), "got {err}");
+}
+
+#[test]
+fn recover_reports_a_missing_checkpoint_and_a_corrupted_base() {
+    use bgpkit_snap::journal::Journal;
+
+    // a checkpoint named by state.json that was deleted is a BadRecord, not an io error
+    let d = dir("recover-missing-checkpoint");
+    let tree = TreeId::from_name("recover-missing-checkpoint");
+    {
+        let mut j: Journal<V> = Journal::start(&d, tree).unwrap();
+        j.insert("10.0.0.0/8".parse().unwrap(), V(1)).unwrap();
+        j.checkpoint(&Opts::now()).unwrap();
+    }
+    let checkpoint = std::fs::read_dir(&d)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("snapshot-") && n.ends_with(".snap"))
+        })
+        .expect("a checkpoint file exists");
+    std::fs::remove_file(&checkpoint).unwrap();
+    let err = match Journal::<V>::open(&d) {
+        Ok(_) => panic!("a journal whose checkpoint is gone must not open"),
+        Err(e) => e,
+    };
+    assert!(
+        matches!(err, bgpkit_snap::Error::BadRecord(m) if m.contains("missing")),
+        "got {err}"
+    );
+
+    // a base whose bytes no longer match its content id is BaseLost, not a content error
+    let d = dir("recover-corrupt-base");
+    let base = d.join("base.snap");
+    let log = d.join("log");
+    {
+        let mut w: Writer<V> = Writer::new();
+        w.insert("10.0.0.0/8".parse().unwrap(), V(1)).unwrap();
+        w.finish_to(&base, &Opts::now()).unwrap();
+        let mut j: Journal<V> = Journal::attach(&base, &log).unwrap();
+        j.insert("192.0.2.0/24".parse().unwrap(), V(2)).unwrap();
+        j.sync().unwrap();
+    }
+    let mut raw = std::fs::read(&base).unwrap();
+    let last = raw.len() - 1;
+    raw[last] ^= 0xff;
+    std::fs::write(&base, &raw).unwrap();
+    let err = match Journal::<V>::open(&log) {
+        Ok(_) => panic!("a corrupted base must not open"),
+        Err(e) => e,
+    };
+    assert!(matches!(err, bgpkit_snap::Error::BaseLost(_)), "got {err}");
+    assert!(format!("{err}").contains("not the one"), "got {err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn repair_reports_a_dangling_checkpoint_as_gone() {
+    use bgpkit_snap::journal::Journal;
+    let d = dir("repair-dangling");
+    // no state.json: repair looks for the newest snapshot-*.snap on disk; a dangling
+    // symlink with that name must be reported as gone, not as an io error
+    let link = d.join("snapshot-1-1.snap");
+    std::os::unix::fs::symlink(d.join("nowhere.snap"), &link).unwrap();
+    let err = match Journal::<V>::repair(&d, TreeId::from_name("dangling"), None) {
+        Ok(_) => panic!("there is no checkpoint to repair from"),
+        Err(e) => e,
+    };
+    assert!(
+        matches!(err, bgpkit_snap::Error::BadRecord(m) if m.contains("gone")),
+        "got {err}"
+    );
+}
