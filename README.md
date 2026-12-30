@@ -5,13 +5,15 @@ for building one incrementally.
 
 `bgpkit-snap` stores a map from IP prefixes to arbitrary values in a single
 immutable file that is read once, validated once, and then queried in memory
-without parsing. The same
+without parsing. Opening reads the file once into an aligned buffer, so it holds one
+copy of the object (peak memory is the file size), and `Clone` shares that copy instead
+of duplicating it. The same
 data built in any insertion order has the same content id, which is a hash of the
 tries and their sections, not of the file: `created_at` and the rest of the
 provenance in the header are deliberately outside it. A journal turns a live, mutable tree into the
 next snapshot without losing updates.
 
-Status: **0.1.0**, pre-stable. The interface is expected to change; `0.1.x` is
+Status: **0.2.0**, pre-stable. The interface is expected to change; `0.2.x` is
 deliberate rather than modesty, because a container format that real services depend on
 needs a year of use before its API can be called settled. The published
 `1.0.0-rc.3` predates the owned view, `TreeId`, `to_snapshot`, merge and the journal
@@ -68,9 +70,13 @@ one, which is what makes the file safe to share and cheap to verify.
 ## Quick start
 
 A value type is one attribute: `#[snap_value]` adds `rkyv`'s derives and the id, so the
-crate that uses it needs no `rkyv` dependency of its own. It is on `main` and arrives in
-0.2.0; on the published 0.1.0, write the four derives and `#[snap(type_id = "...")]`
-instead (both forms are described in `docs/usage.md`).
+crate that uses it needs no `rkyv` dependency of its own. It ships in 0.2.0 and later;
+on 0.1.0, write the four derives and `#[snap(type_id = "...")]` instead (both forms are
+described in `docs/usage.md`).
+
+Keys and query arguments are `ipnet::IpNet`; a value is archived, so a prefix stored
+inside a value uses `bgpkit_snap::Prefix` (`IpNet` has no `rkyv` support), which converts
+to and from `IpNet`, `Ipv4Net` and `Ipv6Net` and serializes to serde as a string.
 
 ```rust
 use bgpkit_snap::snap_value;

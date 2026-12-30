@@ -22,13 +22,13 @@ Library, without the derive:
 
 ```toml
 [dependencies]
-bgpkit-snap = "0.1"
+bgpkit-snap = "0.2"
 ```
 
 With `#[derive(SnapValue)]` (brings `syn` and `quote` into your build):
 
 ```toml
-bgpkit-snap = { version = "0.1", features = ["derive"] }
+bgpkit-snap = { version = "0.2", features = ["derive"] }
 ```
 
 The CLI (binary `bgpkit-snap`: `snap` is Ubuntu's):
@@ -44,8 +44,7 @@ The trie stores any `rkyv` type. A value has to declare one stable id, because t
 goes into the file header and a reader refuses an object written under another id.
 
 `#[snap_value]` takes the type and does the rest, so a caller needs no `rkyv` in its
-manifest at all. It is on `main` and ships in 0.2.0; this crate at 0.1.0 has only the
-derive form below:
+manifest at all. It ships in 0.2.0 and later; 0.1.0 has only the derive form below:
 
 ```rust
 use bgpkit_snap::snap_value;
@@ -91,6 +90,41 @@ empty. A value that cannot fit is refused when the object is written, not when i
 read. `u32` (`snap.u32:v1`) and `u64` (`snap.u64:v1`) are implemented by the crate, so a
 simple counter needs no type of its own.
 
+### Keys are `IpNet`, values are archived
+
+A key or a query argument is an `ipnet::IpNet` (or `Ipv4Net` / `Ipv6Net`): the trie
+stores its topology, not its keys, so a key needs no archive support and is rebuilt from
+the path when a query returns it.
+
+A value is different: `rkyv` archives every value, so a field of a value type needs
+`rkyv`'s traits. `ipnet::IpNet` does not implement them (ipnet 2.12 has no `rkyv`
+feature), which is why putting an `IpNet` into a value type fails to compile. Use
+`bgpkit_snap::Prefix` instead: the network address and the prefix length, both of which
+`rkyv` already archives, with conversions to and from `IpNet`, `Ipv4Net` and `Ipv6Net`
+and `serde` as `"10.0.0.0/8"`:
+
+```rust
+use bgpkit_snap::ipnet::IpNet;
+use bgpkit_snap::{snap_value, Prefix};
+
+#[snap_value("demo.roa-record:v1")]
+#[derive(Debug, PartialEq)]
+struct RoaRecord {
+    prefix: Prefix,
+    max_length: u8,
+    origin: u32,
+}
+
+let prefix = Prefix::from("10.1.2.0/24".parse::<IpNet>()?);
+assert_eq!(prefix.to_ipnet(), "10.1.2.0/24".parse::<IpNet>()?);
+let record = RoaRecord { prefix, max_length: 24, origin: 64512 };
+```
+
+`Prefix` is canonical: host bits are cleared (`10.1.2.3/8` is `10.0.0.0/8`,
+`Prefix::new(addr, len)` refuses a length that does not fit the family), it is itself a
+value type (`snap.prefix:v1`), and the archive check enforces the length rule, so an
+object whose value claims an IPv4 `/33` is refused when it is opened.
+
 ## Snapshots
 
 Build, write, read back:
@@ -126,6 +160,29 @@ Queries. `search` takes an address, everything else takes a prefix:
 `T`. Both are views over the same bytes, so `owned()` costs nothing until a value is
 decoded. Use the archived form in a loop and the owned form when you want to keep or
 print a value.
+
+### Loading, memory and sharing
+
+The bytes are owned, not memory-mapped: `open` reads the file once, straight into the
+16-byte-aligned buffer the archives are read from, so opening holds one copy of the
+object in memory and its peak is roughly the file size (there is no second buffer). The
+whole object is validated during `open` (header, layout, section table, content id, and
+both trie archives), so lookups afterwards never touch the disk and never re-validate.
+`from_bytes` copies the caller's slice into that aligned buffer; `from_aligned` takes an
+already aligned `AlignedVec` without copying.
+
+`Snapshot` is an immutable handle and `Clone` is O(1): a clone shares the same bytes
+behind one reference count instead of copying the object, and it shares the header and
+section table too (a few hundred bytes). Clone it to share one object across threads or
+tasks, or keep it in an `Arc` when readers swap the whole `Snapshot` for a newer object:
+
+```rust
+let shared: Snapshot<PeerCount> = snap.clone();
+```
+
+A reader keeps the object it opened: replacing the file (`finish_to` renames a new
+object over the path) does not change a `Snapshot` that is already open, and a clone
+outlives the original.
 
 `address_counts()` returns `Count::{NoEntries, All, Exact(u128)}`; `Display` prints
 `0`, `all` or the number, and `Count::exact()` gives the number when there is one. A
@@ -164,9 +221,11 @@ let seen = snap.section_trie::<FirstSeen>(16)?.expect("the section exists");
 let (prefix, first) = seen.lpm("10.1.2.3/32".parse()?)?;
 ```
 
-The same queries as the main trie are there: `len`, `get_exact`, `lpm`, `iter`. The body
-records the value type id, so reading a section as the wrong type is `ConfigMismatch`
-instead of a reinterpretation of its bytes.
+The same queries as the main trie are there: `len`, `get_exact`, `contains_key`, `lpm`,
+`search`, `spm`, `is_covered`, `is_covered_in_aggregate`, `cover`, `children`, `iter`,
+`iter_from` and `address_counts`, with the same names and the same results (they run the
+same implementation as `Snapshot`). The body records the value type id, so reading a
+section as the wrong type is `ConfigMismatch` instead of a reinterpretation of its bytes.
 
 ## Verification
 
