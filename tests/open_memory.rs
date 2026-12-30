@@ -152,6 +152,22 @@ fn opening_a_snapshot_holds_one_copy_of_the_object() {
         "a truncated file allocated {growth} bytes before it was refused"
     );
 
+    // and a file with bytes past the declared length is refused the same way, also
+    // before the declared size is allocated
+    let mut long = bytes.clone();
+    long.extend_from_slice(&[0u8; 10]);
+    let long_path = dir.join("long.snap");
+    std::fs::write(&long_path, &long).unwrap();
+    let (refused, growth) = peak_growth(|| bgpkit_snap::Snapshot::<V>::open(&long_path));
+    assert!(
+        matches!(refused, Err(bgpkit_snap::Error::Truncated { .. })),
+        "a file with trailing bytes past the declared length is refused"
+    );
+    assert!(
+        growth < 4096,
+        "an overlong file allocated {growth} bytes before it was refused"
+    );
+
     // the same through `from_bytes`: the header and layout are checked before the copy
     let (refused, growth) = peak_growth(|| bgpkit_snap::Snapshot::<V>::from_bytes(&bytes[..cut]));
     assert!(

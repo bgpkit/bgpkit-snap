@@ -1282,7 +1282,7 @@ pub fn read_aligned(path: impl AsRef<std::path::Path>) -> Result<AlignedVec, Err
     // cannot make this buffer grow without bound
     let extra = declared.saturating_add(1).saturating_sub(got);
     aligned.extend_from_reader(&mut (&mut file).take(extra as u64))?;
-    if aligned.len() > declared {
+    if aligned.len() != declared {
         return Err(Error::Truncated {
             need: declared,
             have: aligned.len(),

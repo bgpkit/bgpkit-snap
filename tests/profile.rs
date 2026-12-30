@@ -411,6 +411,16 @@ fn default_routes_cover_both_families_end_to_end() {
         side.spm(probe).unwrap(),
         "a default route is the shortest-prefix match"
     );
+    assert_eq!(
+        side.spm(probe).unwrap(),
+        Some(("0.0.0.0/0".parse().unwrap(), Origin(1)))
+    );
+    let probe6: ipnet::IpNet = "2001:db8::1/128".parse().unwrap();
+    assert_eq!(snap.owned().spm(probe6).unwrap(), side.spm(probe6).unwrap());
+    assert_eq!(
+        side.spm(probe6).unwrap(),
+        Some(("::/0".parse().unwrap(), Origin(2)))
+    );
 }
 
 #[test]

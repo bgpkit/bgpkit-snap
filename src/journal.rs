@@ -1126,16 +1126,18 @@ where
             return Err(Error::BadOpts("there is no checkpoint to repair from"));
         };
         let path = dir.join(file);
-        // the tree check is a header claim, so read only the 192-byte header for it: a
-        // checkpoint from another tree is reported as such even when its body would fail
-        // validation too (the order this had before it opened through `open_with`)
+        // one read, in the order the single-file path had: the header's tree id is
+        // checked before the body is validated, so a foreign checkpoint is reported as
+        // foreign even when its body would fail validation too, and the same alignment
+        // buffer is handed to the typed check without reopening the path
+        let aligned = crate::read_aligned(&path).map_err(|e| match e {
+            Error::Io(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                Error::BadRecord("the newest checkpoint named on disk is gone")
+            }
+            other => other,
+        })?;
         let (generation, base) = {
-            let header = peek_header(&path).map_err(|e| match e {
-                Error::Io(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                    Error::BadRecord("the newest checkpoint named on disk is gone")
-                }
-                other => other,
-            })?;
+            let header = crate::Header::parse(&aligned)?;
             match header.stream() {
                 Some(s) if s.tree_id == tree_id => (s.generation, s.base_seq),
                 _ => return Err(Error::BadRecord("the checkpoint belongs to another tree")),
@@ -1147,7 +1149,8 @@ where
                 Some(entry.id) == self.0
             }
         }
-        let snapshot = Snapshot::<T>::open_with(&path, &KnownPayload(payload.map(|p| p.id)))?;
+        let snapshot =
+            Snapshot::<T>::from_aligned_with(aligned, &KnownPayload(payload.map(|p| p.id)))?;
 
         // the state written below must describe the object that exists, not the
         // configuration the caller happened to pass. Comparing every non-family
@@ -1648,22 +1651,6 @@ fn prefix_from_fields(family: u8, len: u8, addr: &[u8; 16]) -> Option<IpNet> {
         6 => ipnet::Ipv6Net::new((*addr).into(), len).ok().map(IpNet::V6),
         _ => None,
     }
-}
-
-/// Parse the 192-byte header of an object on disk without reading its body.
-fn peek_header(path: &Path) -> Result<crate::Header, Error> {
-    let mut file = File::open(path)?;
-    let mut head = [0u8; crate::HEADER_LEN];
-    let mut got = 0;
-    while got < head.len() {
-        match file.read(&mut head[got..]) {
-            Ok(0) => break,
-            Ok(n) => got += n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(Error::Io(e)),
-        }
-    }
-    crate::Header::parse(&head[..got])
 }
 
 /// The value type a journal directory records, for a tool that has to choose a `T`
