@@ -20,12 +20,15 @@
 //! let first = seen.and_then(|t| t.lpm("10.1.2.3".parse().ok()?)?);
 //! ```
 
+use std::net::IpAddr;
+
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use prefix_trie::rkyv::ArchivedPrefixMap;
 use prefix_trie::PrefixMap;
 use rkyv::rancor::Error as RkyvError;
 
-use crate::{Error, SnapValue, Snapshot};
+use crate::query::Tries;
+use crate::{AddressCounts, Error, SnapValue, Snapshot};
 
 /// Where each archive starts, in a body that begins with the value type id.
 ///
@@ -77,11 +80,13 @@ impl<U: SnapValue> TrieSection<U> {
     ///
     /// The same rule as the main trie: a prefix with host bits set is refused, because
     /// storing it under its network address would make the key asked for and the key
-    /// returned differ.
-    pub fn insert(&mut self, prefix: IpNet, value: U) -> Result<(), Error> {
+    /// returned differ, and the value's `canonicalize` hook runs before it is written, so
+    /// a section's bytes do not depend on insertion order.
+    pub fn insert(&mut self, prefix: IpNet, mut value: U) -> Result<(), Error> {
         if prefix.addr() != prefix.network() {
             return Err(Error::BadPrefix(prefix.to_string()));
         }
+        value.canonicalize();
         match prefix {
             IpNet::V4(p) => {
                 self.v4.insert(p, value);
@@ -122,7 +127,10 @@ impl<U: SnapValue> TrieSection<U> {
 /// A profile section that holds a trie, as a queryable view.
 ///
 /// Values come back by value: the archived form stays inside this crate, so a caller
-/// never names it.
+/// never names it. The queries are the same ones `Snapshot` answers, with the same
+/// names and the same results, because both views run the same implementation; a prefix
+/// answered by the main trie and by a profile section holding the same entries gives
+/// identical answers.
 pub struct ProfileTrie<'a, U: SnapValue> {
     v4: Option<&'a ArchivedPrefixMap<Ipv4Net, U>>,
     v6: Option<&'a ArchivedPrefixMap<Ipv6Net, U>>,
@@ -133,9 +141,17 @@ where
     U::Archived: for<'b> rkyv::bytecheck::CheckBytes<rkyv::api::high::HighValidator<'b, RkyvError>>
         + rkyv::Deserialize<U, rkyv::api::high::HighDeserializer<RkyvError>>,
 {
+    /// The two archives, in the shape the shared queries take.
+    fn tries(&self) -> Tries<'_, U> {
+        Tries {
+            v4: self.v4,
+            v6: self.v6,
+        }
+    }
+
     /// How many prefixes the section holds.
     pub fn len(&self) -> usize {
-        self.v4.map(|m| m.len()).unwrap_or(0) + self.v6.map(|m| m.len()).unwrap_or(0)
+        self.tries().len()
     }
 
     /// Whether the section holds nothing.
@@ -145,52 +161,89 @@ where
 
     /// The value stored for exactly this prefix.
     pub fn get_exact(&self, prefix: IpNet) -> Option<U> {
-        let value = match prefix {
-            IpNet::V4(p) => self.v4.and_then(|m| m.get(&p)),
-            IpNet::V6(p) => self.v6.and_then(|m| m.get(&p)),
-        }?;
-        rkyv::deserialize::<U, RkyvError>(value).ok()
+        decode(self.tries().get_exact(prefix)?)
+    }
+
+    /// Whether an entry is stored exactly at `prefix`.
+    pub fn contains_key(&self, prefix: IpNet) -> bool {
+        self.tries().contains_key(prefix)
     }
 
     /// The most specific prefix that covers `prefix`.
     pub fn lpm(&self, prefix: IpNet) -> Option<(IpNet, U)> {
-        match prefix {
-            IpNet::V4(p) => {
-                let (found, value) = self.v4?.get_lpm(&p)?;
-                Some((
-                    IpNet::V4(found),
-                    rkyv::deserialize::<U, RkyvError>(value).ok()?,
-                ))
-            }
-            IpNet::V6(p) => {
-                let (found, value) = self.v6?.get_lpm(&p)?;
-                Some((
-                    IpNet::V6(found),
-                    rkyv::deserialize::<U, RkyvError>(value).ok()?,
-                ))
-            }
-        }
+        let (found, value) = self.tries().lpm(prefix)?;
+        Some((found, decode(value)?))
+    }
+
+    /// The most specific prefix that covers `addr`.
+    pub fn search(&self, addr: IpAddr) -> Option<(IpNet, U)> {
+        let (found, value) = self.tries().search(addr)?;
+        Some((found, decode(value)?))
+    }
+
+    /// The least specific prefix that covers `prefix`.
+    pub fn spm(&self, prefix: IpNet) -> Option<(IpNet, U)> {
+        let (found, value) = self.tries().spm(prefix)?;
+        Some((found, decode(value)?))
+    }
+
+    /// Whether any stored entry covers `prefix`.
+    pub fn is_covered(&self, prefix: IpNet) -> bool {
+        self.tries().is_covered(prefix)
+    }
+
+    /// Whether `prefix` is covered by an aggregate entry, that is a stored prefix
+    /// carrying its whole subtree.
+    pub fn is_covered_in_aggregate(&self, prefix: IpNet) -> bool {
+        self.tries().is_covered_in_aggregate(prefix)
+    }
+
+    /// Every prefix that covers `prefix`, least specific first.
+    pub fn cover(&self, prefix: IpNet) -> Vec<(IpNet, U)> {
+        decode_all(self.tries().cover(prefix))
+    }
+
+    /// The prefix itself when stored, plus everything under it, in trie order.
+    pub fn children(&self, prefix: IpNet) -> Vec<(IpNet, U)> {
+        decode_all(self.tries().children(prefix))
     }
 
     /// Every prefix and value in the section, IPv4 first.
     pub fn iter(&self) -> Vec<(IpNet, U)> {
-        let mut out = Vec::with_capacity(self.len());
-        if let Some(m) = self.v4 {
-            for (p, v) in m.iter() {
-                if let Ok(v) = rkyv::deserialize::<U, RkyvError>(v) {
-                    out.push((IpNet::V4(p), v));
-                }
-            }
-        }
-        if let Some(m) = self.v6 {
-            for (p, v) in m.iter() {
-                if let Ok(v) = rkyv::deserialize::<U, RkyvError>(v) {
-                    out.push((IpNet::V6(p), v));
-                }
-            }
-        }
-        out
+        decode_all(self.tries().iter())
     }
+
+    /// Every entry at or after `prefix` in trie order, within `prefix`'s family.
+    pub fn iter_from(&self, prefix: IpNet, inclusive: bool) -> Vec<(IpNet, U)> {
+        decode_all(self.tries().iter_from(prefix, inclusive))
+    }
+
+    /// How many addresses the entries cover, per family.
+    pub fn address_counts(&self) -> AddressCounts {
+        self.tries().address_counts()
+    }
+}
+
+/// Decode one archived value; a value the type refuses reads as absent, the convention
+/// this view already had for `get_exact`, `lpm` and `iter`.
+fn decode<U>(value: &U::Archived) -> Option<U>
+where
+    U: SnapValue,
+    U::Archived: rkyv::Deserialize<U, rkyv::api::high::HighDeserializer<RkyvError>>,
+{
+    rkyv::deserialize::<U, RkyvError>(value).ok()
+}
+
+/// Decode a whole query result, skipping values the type refuses.
+fn decode_all<'a, U>(entries: impl IntoIterator<Item = (IpNet, &'a U::Archived)>) -> Vec<(IpNet, U)>
+where
+    U: SnapValue,
+    U::Archived: rkyv::Deserialize<U, rkyv::api::high::HighDeserializer<RkyvError>> + 'a,
+{
+    entries
+        .into_iter()
+        .filter_map(|(prefix, value)| Some((prefix, decode(value)?)))
+        .collect()
 }
 
 impl<T: SnapValue> Snapshot<T> {

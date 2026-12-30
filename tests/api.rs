@@ -161,3 +161,43 @@ fn build_empty() -> Vec<u8> {
     let w: Writer<V> = Writer::new();
     w.finish(&Opts::now()).unwrap()
 }
+
+#[test]
+fn an_aligned_buffer_opens_without_copying() {
+    let mut w: Writer<V> = Writer::new();
+    w.insert("10.0.0.0/8".parse().unwrap(), V(1)).unwrap();
+    let bytes = w.finish(&Opts::now()).unwrap();
+    let mut aligned = bgpkit_snap::rkyv::util::AlignedVec::with_capacity(bytes.len());
+    aligned.extend_from_slice(&bytes);
+    let snap: Snapshot<V> = Snapshot::from_aligned(aligned).expect("an aligned object opens");
+    assert_eq!(snap.len(), 1);
+}
+
+#[test]
+fn a_cloned_snapshot_shares_the_object_and_outlives_the_file() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Snapshot<V>>();
+
+    let dir = std::env::temp_dir().join(format!("snap-api-clone-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("clone.snap");
+    let snap = build(&path);
+    let shared = snap.clone();
+    assert_eq!(shared.content_id(), snap.content_id());
+    assert_eq!(shared.len(), snap.len());
+
+    // a reader keeps the object it opened: replacing the file does not change it
+    let mut w: Writer<V> = Writer::new();
+    w.insert("172.16.0.0/12".parse().unwrap(), V(9)).unwrap();
+    w.finish_to(&path, &Opts::now()).unwrap();
+    drop(snap);
+
+    // the clone still answers from the bytes it was opened with
+    assert_eq!(shared.len(), 6);
+    assert!(shared.get_exact("10.1.0.0/16".parse().unwrap()).is_some());
+    assert!(shared.get_exact("172.16.0.0/12".parse().unwrap()).is_none());
+    let reopened: Snapshot<V> = Snapshot::open(&path).unwrap();
+    assert_eq!(reopened.len(), 1);
+
+    std::fs::remove_dir_all(&dir).ok();
+}

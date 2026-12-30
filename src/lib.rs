@@ -10,10 +10,11 @@
 #![deny(unsafe_code)]
 
 use std::fmt;
+use std::sync::Arc;
 
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use prefix_trie::rkyv::ArchivedPrefixMap;
-use prefix_trie::{AsView, PrefixMap, TrieView};
+use prefix_trie::PrefixMap;
 use rkyv::rancor::Error as RkyvError;
 
 /// The address types this crate takes and returns, re-exported so a caller cannot
@@ -37,12 +38,17 @@ use std::io::Write;
 
 pub mod header;
 pub mod journal;
+pub mod prefix;
 pub mod profile;
+mod query;
 
 pub use header::{
     Entry, Header, StreamRef, ENTRY_LEN, FLAG_STREAM, FLAG_WINDOW, HEADER_LEN, ID_V4, ID_V6,
     KIND_PAYLOAD, KIND_V4, KIND_V6,
 };
+pub use prefix::Prefix;
+
+use query::Tries;
 
 /// The serializer `rkyv::to_bytes` builds, so the value bound can name it.
 pub type HighSer<'a> =
@@ -1160,15 +1166,37 @@ impl Validator for NoValidator {}
 
 /// An immutable object, validated once and then queried in memory.
 ///
-/// The bytes are owned, not mapped: `open` reads the file, checks the container and
-/// both trie archives, and hands back something that answers lookups without further
-/// parsing.
+/// The bytes are owned, not memory-mapped: `open` reads the file once, straight into the
+/// aligned buffer the archives are read from (no intermediate copy, so peak memory during
+/// open is roughly the file size), checks the container and both trie archives, and hands
+/// back something that answers lookups without further parsing. A mapped file that is
+/// changed in place would be undefined behaviour under the archived tries, so there is
+/// no mapped path and the bytes stay a private copy.
+///
+/// `Clone` is cheap: a clone shares the same bytes behind one reference count rather
+/// than copying the object, so a snapshot is an immutable shared handle. Clone it to
+/// share one object across threads or tasks (or keep it in an `Arc` if the readers swap
+/// the whole `Snapshot` for a newer object).
 pub struct Snapshot<T: SnapValue> {
-    bytes: AlignedVec,
+    bytes: Arc<AlignedVec>,
     header: Header,
     sections: Vec<SectionRef>,
     table_range: (usize, usize),
     _t: std::marker::PhantomData<T>,
+}
+
+impl<T: SnapValue> Clone for Snapshot<T> {
+    /// Share the bytes: `clone` is O(1) and copies no object data. The header and the
+    /// section table are copied, which is a few hundred bytes.
+    fn clone(&self) -> Self {
+        Self {
+            bytes: Arc::clone(&self.bytes),
+            header: self.header,
+            sections: self.sections.clone(),
+            table_range: self.table_range,
+            _t: std::marker::PhantomData,
+        }
+    }
 }
 
 impl<T: SnapValue> fmt::Debug for Snapshot<T> {
@@ -1180,14 +1208,37 @@ impl<T: SnapValue> fmt::Debug for Snapshot<T> {
     }
 }
 
+/// Read a whole file into the aligned buffer the archives are read from.
+///
+/// `std::fs::read` would build a `Vec` first and the reader would then copy it into an
+/// aligned buffer; reading straight into the aligned buffer keeps one copy of the object
+/// in memory instead of two.
+fn read_aligned(path: &std::path::Path) -> Result<AlignedVec, Error> {
+    let mut file = std::fs::File::open(path)?;
+    // the size is a capacity hint only: `extend_from_reader` reads to end of file, so a
+    // file that grows or shrinks while being read is still read whole
+    let hint = file
+        .metadata()
+        .ok()
+        .and_then(|m| usize::try_from(m.len()).ok())
+        .unwrap_or(0);
+    let mut aligned = AlignedVec::with_capacity(hint);
+    aligned.extend_from_reader(&mut file)?;
+    Ok(aligned)
+}
+
 impl<T: SnapValue> Snapshot<T> {
     /// Read and validate an object from a path.
+    ///
+    /// The file is read once, straight into the aligned buffer, so opening holds one copy
+    /// of the object in memory (peak memory during open is roughly the file size). The
+    /// container and both trie archives are validated before this returns.
     pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self, Error>
     where
         T::Archived:
             for<'a> rkyv::bytecheck::CheckBytes<rkyv::api::high::HighValidator<'a, RkyvError>>,
     {
-        Self::from_bytes(&std::fs::read(path.as_ref())?)
+        Self::from_aligned_with(read_aligned(path.as_ref())?, &NoValidator)
     }
 
     /// The same, for a profile whose sections this reader implements.
@@ -1199,10 +1250,14 @@ impl<T: SnapValue> Snapshot<T> {
         T::Archived:
             for<'a> rkyv::bytecheck::CheckBytes<rkyv::api::high::HighValidator<'a, RkyvError>>,
     {
-        Self::from_bytes_with(&std::fs::read(path.as_ref())?, validator)
+        Self::from_aligned_with(read_aligned(path.as_ref())?, validator)
     }
 
     /// Validate an object already in memory.
+    ///
+    /// `from_bytes` copies `raw` into the 16-byte-aligned buffer the archives require. To
+    /// avoid that copy, read the file with `open` or hand an already aligned buffer to
+    /// `from_aligned`.
     pub fn from_bytes(raw: &[u8]) -> Result<Self, Error>
     where
         T::Archived:
@@ -1217,11 +1272,28 @@ impl<T: SnapValue> Snapshot<T> {
         T::Archived:
             for<'a> rkyv::bytecheck::CheckBytes<rkyv::api::high::HighValidator<'a, RkyvError>>,
     {
-        let header = Header::parse(raw)?;
-        header.check_layout(raw.len())?;
-
         let mut aligned = AlignedVec::with_capacity(raw.len());
         aligned.extend_from_slice(raw);
+        Self::from_aligned_with(aligned, validator)
+    }
+
+    /// Validate an object whose bytes are already in an aligned buffer, without copying.
+    pub fn from_aligned(bytes: AlignedVec) -> Result<Self, Error>
+    where
+        T::Archived:
+            for<'a> rkyv::bytecheck::CheckBytes<rkyv::api::high::HighValidator<'a, RkyvError>>,
+    {
+        Self::from_aligned_with(bytes, &NoValidator)
+    }
+
+    /// The same, for a profile whose sections this reader implements.
+    pub fn from_aligned_with(aligned: AlignedVec, validator: &dyn Validator) -> Result<Self, Error>
+    where
+        T::Archived:
+            for<'a> rkyv::bytecheck::CheckBytes<rkyv::api::high::HighValidator<'a, RkyvError>>,
+    {
+        let header = Header::parse(&aligned)?;
+        header.check_layout(aligned.len())?;
 
         let table_start = HEADER_LEN;
         let table_end = table_start + header.section_table_len as usize;
@@ -1253,7 +1325,7 @@ impl<T: SnapValue> Snapshot<T> {
         }
 
         let snap = Snapshot {
-            bytes: aligned,
+            bytes: Arc::new(aligned),
             header,
             sections,
             table_range: (table_start, table_end),
@@ -1307,7 +1379,7 @@ impl<T: SnapValue> Snapshot<T> {
         SnapshotView {
             header: &self.header,
             sections: &self.sections,
-            bytes: &self.bytes,
+            bytes: self.bytes.as_slice(),
             table: &self.bytes[self.table_range.0..self.table_range.1],
         }
     }
@@ -1362,9 +1434,17 @@ impl<T: SnapValue> Snapshot<T> {
             .map(|s| unsafe { rkyv::access_unchecked::<ArchivedPrefixMap<Ipv6Net, T>>(s) })
     }
 
+    /// The two archived tries this object holds.
+    fn tries(&self) -> Tries<'_, T> {
+        Tries {
+            v4: self.v4(),
+            v6: self.v6(),
+        }
+    }
+
     /// How many prefixes the object holds.
     pub fn len(&self) -> usize {
-        self.v4().map(|m| m.len()).unwrap_or(0) + self.v6().map(|m| m.len()).unwrap_or(0)
+        self.tries().len()
     }
 
     /// Whether the object holds nothing.
@@ -1374,20 +1454,7 @@ impl<T: SnapValue> Snapshot<T> {
 
     /// Longest-prefix match for a single address.
     pub fn search(&self, addr: std::net::IpAddr) -> Option<(IpNet, &T::Archived)> {
-        match addr {
-            std::net::IpAddr::V4(a) => {
-                let p = Ipv4Net::new(a, 32).ok()?;
-                let map = self.v4()?;
-                let (lpm, value) = map.get_lpm(&p)?;
-                Some((IpNet::V4(lpm), value))
-            }
-            std::net::IpAddr::V6(a) => {
-                let p = Ipv6Net::new(a, 128).ok()?;
-                let map = self.v6()?;
-                let (lpm, value) = map.get_lpm(&p)?;
-                Some((IpNet::V6(lpm), value))
-            }
-        }
+        self.tries().search(addr)
     }
 
     /// Longest prefix that covers `prefix`, and its value.
@@ -1395,86 +1462,45 @@ impl<T: SnapValue> Snapshot<T> {
     /// `prefix` is a prefix, not an address: for one address use `search`, which
     /// builds the `/32` or `/128` for you.
     pub fn lpm(&self, prefix: IpNet) -> Option<(IpNet, &T::Archived)> {
-        match prefix {
-            IpNet::V4(p) => {
-                let map = self.v4()?;
-                let (lpm, value) = map.get_lpm(&p)?;
-                Some((IpNet::V4(lpm), value))
-            }
-            IpNet::V6(p) => {
-                let map = self.v6()?;
-                let (lpm, value) = map.get_lpm(&p)?;
-                Some((IpNet::V6(lpm), value))
-            }
-        }
+        self.tries().lpm(prefix)
     }
 
     // ---- the read side of prefix_trie, with IpNet keys ----
     //
     // A snapshot holds two tries, one per family. These forward the map's own
     // read API so a caller does not have to match on the family and hold two
-    // code paths for every query.
+    // code paths for every query. The queries themselves live in `query.rs`, shared
+    // with `ProfileTrie`, so the two views answer from one implementation.
 
     /// The value stored exactly at `prefix`, with no ancestor fallback.
     pub fn get_exact(&self, prefix: IpNet) -> Option<&T::Archived> {
-        match prefix {
-            IpNet::V4(p) => self.v4().and_then(|m| m.get(&p)),
-            IpNet::V6(p) => self.v6().and_then(|m| m.get(&p)),
-        }
+        self.tries().get_exact(prefix)
     }
 
     /// Whether an entry is stored exactly at `prefix`.
     pub fn contains_key(&self, prefix: IpNet) -> bool {
-        match prefix {
-            IpNet::V4(p) => self.v4().is_some_and(|m| m.contains_key(&p)),
-            IpNet::V6(p) => self.v6().is_some_and(|m| m.contains_key(&p)),
-        }
+        self.tries().contains_key(prefix)
     }
 
     /// The least specific stored entry covering `prefix`.
     pub fn spm(&self, prefix: IpNet) -> Option<(IpNet, &T::Archived)> {
-        match prefix {
-            IpNet::V4(p) => self
-                .v4()
-                .and_then(|m| m.get_spm(&p))
-                .map(|(k, v)| (IpNet::V4(k), v)),
-            IpNet::V6(p) => self
-                .v6()
-                .and_then(|m| m.get_spm(&p))
-                .map(|(k, v)| (IpNet::V6(k), v)),
-        }
+        self.tries().spm(prefix)
     }
 
     /// Whether any stored entry covers `prefix`.
     pub fn is_covered(&self, prefix: IpNet) -> bool {
-        match prefix {
-            IpNet::V4(p) => self.v4().is_some_and(|m| m.is_covered(&p)),
-            IpNet::V6(p) => self.v6().is_some_and(|m| m.is_covered(&p)),
-        }
+        self.tries().is_covered(prefix)
     }
 
     /// Whether `prefix` is covered by an aggregate entry, that is a stored
     /// prefix carrying its whole subtree.
     pub fn is_covered_in_aggregate(&self, prefix: IpNet) -> bool {
-        match prefix {
-            IpNet::V4(p) => self.v4().is_some_and(|m| m.is_covered_in_aggregate(&p)),
-            IpNet::V6(p) => self.v6().is_some_and(|m| m.is_covered_in_aggregate(&p)),
-        }
+        self.tries().is_covered_in_aggregate(prefix)
     }
 
     /// Every entry, IPv4 first then IPv6, in trie order.
     pub fn iter(&self) -> Box<dyn Iterator<Item = (IpNet, &T::Archived)> + '_> {
-        let v4 = self
-            .v4()
-            .into_iter()
-            .flat_map(|m| m.iter())
-            .map(|(p, v)| (IpNet::V4(p), v));
-        let v6 = self
-            .v6()
-            .into_iter()
-            .flat_map(|m| m.iter())
-            .map(|(p, v)| (IpNet::V6(p), v));
-        Box::new(v4.chain(v6))
+        self.tries().iter()
     }
 
     /// Every key, IPv4 first then IPv6.
@@ -1489,58 +1515,22 @@ impl<T: SnapValue> Snapshot<T> {
         prefix: IpNet,
         inclusive: bool,
     ) -> Box<dyn Iterator<Item = (IpNet, &T::Archived)> + '_> {
-        match prefix {
-            IpNet::V4(p) => {
-                let it = self
-                    .v4()
-                    .into_iter()
-                    .flat_map(move |m| m.iter_from(&p, inclusive))
-                    .map(|(k, v)| (IpNet::V4(k), v));
-                Box::new(it)
-            }
-            IpNet::V6(p) => {
-                let it = self
-                    .v6()
-                    .into_iter()
-                    .flat_map(move |m| m.iter_from(&p, inclusive))
-                    .map(|(k, v)| (IpNet::V6(k), v));
-                Box::new(it)
-            }
-        }
+        self.tries().iter_from(prefix, inclusive)
     }
 
     /// Every value, IPv4 first then IPv6.
     pub fn values(&self) -> Box<dyn Iterator<Item = &T::Archived> + '_> {
-        let v4 = self.v4().into_iter().flat_map(|m| m.values());
-        let v6 = self.v6().into_iter().flat_map(|m| m.values());
-        Box::new(v4.chain(v6))
+        self.tries().values()
     }
 
     /// How many addresses the entries cover, per family.
     pub fn address_counts(&self) -> AddressCounts {
-        let count = |m: Option<Option<u128>>| match m {
-            None => Count::NoEntries,
-            Some(None) => Count::All,
-            Some(Some(n)) => Count::Exact(n),
-        };
-        AddressCounts {
-            v4: count(self.v4().map(|m| m.address_count().map(u128::from))),
-            v6: count(self.v6().map(|m| m.address_count())),
-        }
+        self.tries().address_counts()
     }
 
     /// The prefixes that cover `prefix`, each with its value.
     pub fn cover(&self, prefix: IpNet) -> Vec<(IpNet, &T::Archived)> {
-        match prefix {
-            IpNet::V4(p) => self
-                .v4()
-                .map(|m| m.cover(&p).map(|(k, v)| (IpNet::V4(k), v)).collect())
-                .unwrap_or_default(),
-            IpNet::V6(p) => self
-                .v6()
-                .map(|m| m.cover(&p).map(|(k, v)| (IpNet::V6(k), v)).collect())
-                .unwrap_or_default(),
-        }
+        self.tries().cover(prefix)
     }
 
     /// The prefix itself when it is stored, plus everything under it, in trie
@@ -1551,37 +1541,25 @@ impl<T: SnapValue> Snapshot<T> {
     /// key the object contains: a query for `10.1.2.3/16` answers for `10.1.0.0/16`
     /// and returns that key, never the caller's spelling of it.
     pub fn children(&self, prefix: IpNet) -> Vec<(IpNet, &T::Archived)> {
-        let mut out: Vec<(IpNet, &T::Archived)> = Vec::new();
-        match prefix {
-            IpNet::V4(p) => {
-                let p = p.trunc();
-                let Some(map) = self.v4() else { return out };
-                if let Some((k, v)) = map.get_key_value(&p) {
-                    out.push((IpNet::V4(k), v));
-                }
-                if let Some(view) = map.view_at(&p) {
-                    for (k, v) in view.iter() {
-                        if k != p {
-                            out.push((IpNet::V4(k), v));
-                        }
-                    }
-                }
-            }
-            IpNet::V6(p) => {
-                let p = p.trunc();
-                let Some(map) = self.v6() else { return out };
-                if let Some((k, v)) = map.get_key_value(&p) {
-                    out.push((IpNet::V6(k), v));
-                }
-                if let Some(view) = map.view_at(&p) {
-                    for (k, v) in view.iter() {
-                        if k != p {
-                            out.push((IpNet::V6(k), v));
-                        }
-                    }
-                }
-            }
-        }
-        out
+        self.tries().children(prefix)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_clone_shares_the_same_bytes() {
+        let mut w: Writer<u32> = Writer::new();
+        w.insert("10.0.0.0/8".parse().unwrap(), 1).unwrap();
+        let bytes = w.finish(&Opts::now()).unwrap();
+        let snap: Snapshot<u32> = Snapshot::from_bytes(&bytes).unwrap();
+        let clone = snap.clone();
+        assert!(
+            Arc::ptr_eq(&snap.bytes, &clone.bytes),
+            "a clone must share the object's bytes instead of copying them"
+        );
+        assert_eq!(clone.len(), 1);
     }
 }

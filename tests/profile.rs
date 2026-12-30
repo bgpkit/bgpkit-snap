@@ -98,3 +98,167 @@ fn an_object_without_the_section_reports_none() {
     let snap: Snapshot<Origin> = Snapshot::from_bytes(&bytes).unwrap();
     assert!(snap.section_trie::<FirstSeen>(16).unwrap().is_none());
 }
+
+#[test]
+fn a_section_value_runs_its_canonicalize_hook() {
+    // the main writer canonicalizes every value; a section that skipped the hook would
+    // write an order-dependent object for a type whose bytes depend on insertion order
+    #[snap_value("test.sorted:v1", canonicalize = sort)]
+    #[derive(Debug, PartialEq)]
+    struct Sorted(Vec<u32>);
+
+    fn sort(v: &mut Sorted) {
+        v.0.sort_unstable();
+    }
+
+    let mut w: Writer<Origin> = Writer::new();
+    w.insert("10.0.0.0/8".parse().unwrap(), Origin(1)).unwrap();
+    let mut side = TrieSection::<Sorted>::new();
+    side.insert("10.0.0.0/8".parse().unwrap(), Sorted(vec![9, 3, 7]))
+        .unwrap();
+    let body = side.to_bytes().unwrap();
+    let extras = [ExtraSection {
+        id: 16,
+        kind: *b"SORT",
+        required: false,
+        bytes: &body,
+    }];
+    let bytes = w
+        .finish(&Opts {
+            created_at: 1_763_164_800,
+            stream: None,
+            window: None,
+            extras: &extras,
+        })
+        .unwrap();
+    let snap: Snapshot<Origin> = Snapshot::from_bytes(&bytes).unwrap();
+    let side = snap.section_trie::<Sorted>(16).unwrap().unwrap();
+    assert_eq!(
+        side.get_exact("10.0.0.0/8".parse().unwrap()),
+        Some(Sorted(vec![3, 7, 9]))
+    );
+}
+
+/// The same entries in the main trie and in a profile section, with every query asked of
+/// both (issue #3): the two views share one implementation, so the answers must match.
+#[test]
+fn a_profile_trie_answers_every_query_the_main_trie_answers() {
+    let entries = [
+        ("10.0.0.0/8", 1u32),
+        ("10.1.0.0/16", 2),
+        ("10.1.2.0/24", 3),
+        ("10.2.0.0/16", 4),
+        ("192.0.2.0/24", 5),
+        ("2001:db8::/32", 6),
+        ("2001:db8:1::/48", 7),
+        ("2001:db8:1:2::/64", 8),
+    ];
+
+    let mut w: Writer<Origin> = Writer::new();
+    let mut side = TrieSection::<Origin>::new();
+    for (text, value) in entries {
+        let prefix = text.parse().unwrap();
+        w.insert(prefix, Origin(value)).unwrap();
+        side.insert(prefix, Origin(value)).unwrap();
+    }
+    let body = side.to_bytes().unwrap();
+    let extras = [ExtraSection {
+        id: 16,
+        kind: *b"SEEN",
+        required: false,
+        bytes: &body,
+    }];
+    let bytes = w
+        .finish(&Opts {
+            created_at: 1_763_164_800,
+            stream: None,
+            window: None,
+            extras: &extras,
+        })
+        .unwrap();
+    let snap: Snapshot<Origin> = Snapshot::from_bytes(&bytes).unwrap();
+    let side = snap
+        .section_trie::<Origin>(16)
+        .unwrap()
+        .expect("the section exists");
+    let main = snap.owned();
+
+    let prefixes = [
+        "10.0.0.0/8",
+        "10.1.0.0/16",
+        "10.1.2.0/24",
+        "10.1.2.128/25",
+        "10.1.2.3/16",
+        "10.2.0.0/16",
+        "10.3.0.0/16",
+        "192.0.2.0/24",
+        "172.16.0.0/12",
+        "2001:db8::/32",
+        "2001:db8:1::/48",
+        "2001:db8:1:2::/64",
+        "2001:db8:1:1::/64",
+        "2001:db8:2::/48",
+        "2001:db9::/32",
+    ];
+    for text in prefixes {
+        let p: ipnet::IpNet = text.parse().unwrap();
+        assert_eq!(
+            main.get_exact(p).unwrap(),
+            side.get_exact(p),
+            "get_exact {text}"
+        );
+        assert_eq!(
+            snap.contains_key(p),
+            side.contains_key(p),
+            "contains_key {text}"
+        );
+        assert_eq!(main.lpm(p).unwrap(), side.lpm(p), "lpm {text}");
+        assert_eq!(main.spm(p).unwrap(), side.spm(p), "spm {text}");
+        assert_eq!(main.cover(p).unwrap(), side.cover(p), "cover {text}");
+        assert_eq!(
+            main.children(p).unwrap(),
+            side.children(p),
+            "children {text}"
+        );
+        assert_eq!(
+            main.iter_from(p, true).unwrap(),
+            side.iter_from(p, true),
+            "iter_from(true) {text}"
+        );
+        assert_eq!(
+            main.iter_from(p, false).unwrap(),
+            side.iter_from(p, false),
+            "iter_from(false) {text}"
+        );
+        assert_eq!(snap.is_covered(p), side.is_covered(p), "is_covered {text}");
+        assert_eq!(
+            snap.is_covered_in_aggregate(p),
+            side.is_covered_in_aggregate(p),
+            "is_covered_in_aggregate {text}"
+        );
+    }
+
+    let addresses = [
+        "10.1.2.9",
+        "10.5.5.5",
+        "192.0.2.1",
+        "11.0.0.1",
+        "2001:db8:1:2::9",
+        "2001:db8:9::1",
+        "2001:db9::1",
+    ];
+    for text in addresses {
+        let addr: std::net::IpAddr = text.parse().unwrap();
+        assert_eq!(
+            main.search(addr).unwrap(),
+            side.search(addr),
+            "search {text}"
+        );
+    }
+
+    assert_eq!(main.iter().unwrap(), side.iter(), "iter");
+    assert_eq!(main.len(), side.len());
+    assert_eq!(snap.len(), side.len());
+    assert_eq!(snap.address_counts(), side.address_counts());
+    assert!(!side.is_empty());
+}
