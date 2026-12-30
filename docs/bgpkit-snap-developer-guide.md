@@ -85,13 +85,16 @@ prefix length, with conversions to and from `IpNet`, `Ipv4Net` and `Ipv6Net`, `s
 
 ```rust
 # fn main() -> Result<(), Box<dyn std::error::Error>> {
-use bgpkit_snap::{ipnet::IpNet, snap_value, Prefix};
+use bgpkit_snap::{ipnet::IpNet, Prefix, SnapValue};
 
-#[snap_value("example.roa:v1")]
-#[derive(Debug, PartialEq)]
+#[derive(Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 struct Roa {
     prefix: Prefix,
     max_len: u8,
+}
+
+impl SnapValue for Roa {
+    const TYPE_ID: &str = "example.roa:v1";
 }
 
 let roa = Roa { prefix: Prefix::from("10.1.0.0/16".parse::<IpNet>()?), max_len: 24 };
@@ -100,10 +103,15 @@ assert_eq!(roa.prefix.to_ipnet(), "10.1.0.0/16".parse::<IpNet>()?);
 # }
 ```
 
+(With the `derive` feature the same type is `#[snap_value("example.roa:v1")]`, with no
+`rkyv` derives or `rkyv` dependency of its own.)
+
 `Prefix` is canonical: host bits are cleared on the way in (`10.1.2.3/8` becomes
 `10.0.0.0/8`), `Prefix::new(addr, len)` refuses a length that does not fit the family,
-and the archive check enforces the length rule, so an object whose value claims an IPv4
-`/33` is refused when it is opened.
+and the archive check enforces the same rule (host bits zero, length fits the family),
+so an object whose value claims an IPv4 `/33` or `10.1.2.3/8` is refused when it is
+opened. The archived value carries the same accessors (`addr`, `prefix_len`, `to_ipnet`,
+...), so a zero-copy query on `Snapshot<Prefix>` answers without deserializing.
 
 ## Write and read
 

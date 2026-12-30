@@ -120,10 +120,13 @@ assert_eq!(prefix.to_ipnet(), "10.1.2.0/24".parse::<IpNet>()?);
 let record = RoaRecord { prefix, max_length: 24, origin: 64512 };
 ```
 
-`Prefix` is canonical: host bits are cleared (`10.1.2.3/8` is `10.0.0.0/8`,
-`Prefix::new(addr, len)` refuses a length that does not fit the family), it is itself a
-value type (`snap.prefix:v1`), and the archive check enforces the length rule, so an
-object whose value claims an IPv4 `/33` is refused when it is opened.
+`Prefix` is canonical: host bits are cleared on the way in (`10.1.2.3/8` is
+`10.0.0.0/8`, `Prefix::new(addr, len)` refuses a length that does not fit the family),
+it is itself a value type (`snap.prefix:v1`), and the archive check enforces the same
+rule, so an object whose value claims an IPv4 `/33` or `10.1.2.3/8` is refused when it
+is opened. The archived value has the same accessors (`addr`, `prefix_len`, `to_ipnet`,
+`to_ipv4`, `to_ipv6`, `Display`), so a zero-copy query on `Snapshot<Prefix>` answers
+without deserializing the value.
 
 ## Snapshots
 
@@ -218,14 +221,17 @@ let bytes = w.finish(&Opts { created_at: 1_763_164_800, stream: None, window: No
 
 // later, on the reading side
 let seen = snap.section_trie::<FirstSeen>(16)?.expect("the section exists");
-let (prefix, first) = seen.lpm("10.1.2.3/32".parse()?)?;
+let (prefix, first) = seen.lpm("10.1.2.3/32".parse()?)?.expect("10.1.2.3 is covered");
 ```
 
 The same queries as the main trie are there: `len`, `get_exact`, `contains_key`, `lpm`,
 `search`, `spm`, `is_covered`, `is_covered_in_aggregate`, `cover`, `children`, `iter`,
-`iter_from` and `address_counts`, with the same names and the same results (they run the
-same implementation as `Snapshot`). The body records the value type id, so reading a
-section as the wrong type is `ConfigMismatch` instead of a reinterpretation of its bytes.
+`iter_from` and `address_counts`. The value-returning ones return `Result` with the same
+conventions as `Snapshot::owned()` (a value that is present but cannot be decoded is
+`Error::BadValue`, never an absent entry); the bool and count queries cannot fail. Both
+views run the same implementation, so the answers match. The body records the value type
+id, so reading a section as the wrong type is `ConfigMismatch` instead of a
+reinterpretation of its bytes.
 
 ## Verification
 

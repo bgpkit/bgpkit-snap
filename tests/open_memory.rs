@@ -3,7 +3,8 @@
 //! A counting global allocator measures the peak bytes allocated above the test's
 //! baseline while `Snapshot::open` runs. The old path built a `Vec` with `fs::read` and
 //! then copied it into an aligned buffer, so its peak was twice the file size; the
-//! single-copy path peaks at about the file size.
+//! single-copy path peaks at about the file size. A file or slice that is not a snap
+//! object is refused before anything as large as its input is allocated.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -30,11 +31,13 @@ unsafe impl GlobalAlloc for Counting {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        let before = CURRENT.load(Ordering::Relaxed);
         let new_ptr = unsafe { System.realloc(ptr, layout, new_size) };
         if !new_ptr.is_null() {
-            CURRENT.fetch_sub(layout.size(), Ordering::Relaxed);
-            let now = CURRENT.fetch_add(new_size, Ordering::Relaxed) + new_size;
-            PEAK.fetch_max(now, Ordering::Relaxed);
+            // while `realloc` runs, the old and the new buffer can both be live
+            PEAK.fetch_max(before + new_size, Ordering::Relaxed);
+            CURRENT.store(before - layout.size() + new_size, Ordering::Relaxed);
+            PEAK.fetch_max(before - layout.size() + new_size, Ordering::Relaxed);
         }
         new_ptr
     }
@@ -42,6 +45,14 @@ unsafe impl GlobalAlloc for Counting {
 
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
+
+/// Run `f` and return the peak bytes allocated above the current live total.
+fn peak_growth<R>(f: impl FnOnce() -> R) -> (R, usize) {
+    let baseline = CURRENT.load(Ordering::Relaxed);
+    PEAK.store(baseline, Ordering::Relaxed);
+    let result = f();
+    (result, PEAK.load(Ordering::Relaxed) - baseline)
+}
 
 #[derive(Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 struct V([u64; 8]);
@@ -71,16 +82,56 @@ fn opening_a_snapshot_holds_one_copy_of_the_object() {
     let file_len = w.finish_to(&path, &bgpkit_snap::Opts::now()).unwrap() as usize;
     assert!(file_len > 2_000_000, "the fixture must be big: {file_len}");
 
-    let baseline = CURRENT.load(Ordering::Relaxed);
-    PEAK.store(baseline, Ordering::Relaxed);
-    let snap: bgpkit_snap::Snapshot<V> = bgpkit_snap::Snapshot::open(&path).unwrap();
-    let growth = PEAK.load(Ordering::Relaxed) - baseline;
-
+    let (snap, growth) =
+        peak_growth(|| bgpkit_snap::Snapshot::<V>::open(&path).expect("the object opens"));
     assert!(
         growth <= file_len + file_len / 8,
         "open allocated {growth} bytes for a {file_len}-byte object: that is more than one copy"
     );
     assert_eq!(snap.len(), 65_536);
     drop(snap);
+
+    // a file that is not a snap object is refused before its size is allocated: the
+    // header is read and checked first
+    let zeros = dir.join("zeros.bin");
+    std::fs::write(&zeros, vec![0u8; 1 << 20]).unwrap();
+    let (refused, growth) = peak_growth(|| bgpkit_snap::Snapshot::<V>::open(&zeros));
+    assert!(
+        matches!(refused, Err(bgpkit_snap::Error::BadMagic)),
+        "a file of zeros is not an object"
+    );
+    assert!(
+        growth < 4096,
+        "a non-object file allocated {growth} bytes before it was refused"
+    );
+
+    // a huge sparse file is refused at its magic bytes, not by trying to allocate its size
+    let sparse = dir.join("sparse.bin");
+    let f = std::fs::File::create(&sparse).unwrap();
+    f.set_len(1u64 << 40).unwrap();
+    drop(f);
+    let (refused, growth) = peak_growth(|| bgpkit_snap::Snapshot::<V>::open(&sparse));
+    assert!(
+        matches!(refused, Err(bgpkit_snap::Error::BadMagic)),
+        "a sparse file of zeros is not an object"
+    );
+    assert!(
+        growth < 4096,
+        "a 1 TiB sparse file allocated {growth} bytes before it was refused"
+    );
+
+    // the same for a slice that is not an object: `from_bytes` checks the header before
+    // copying the slice into an aligned buffer
+    let junk = vec![0u8; 1 << 20];
+    let (refused, growth) = peak_growth(|| bgpkit_snap::Snapshot::<V>::from_bytes(&junk));
+    assert!(
+        matches!(refused, Err(bgpkit_snap::Error::BadMagic)),
+        "a slice of zeros is not an object"
+    );
+    assert!(
+        growth < 4096,
+        "from_bytes allocated {growth} bytes before it refused a non-object slice"
+    );
+
     std::fs::remove_dir_all(&dir).ok();
 }

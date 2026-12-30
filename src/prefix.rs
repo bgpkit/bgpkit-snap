@@ -40,9 +40,13 @@ use crate::SnapValue;
 ///
 /// The type implements `rkyv`'s archive traits and [`SnapValue`] (`snap.prefix:v1`), so
 /// it can be stored as a value type directly or as a field of a `#[snap_value]` struct.
-/// The archive check also enforces the length invariant, so a `Prefix` decoded from an
-/// object is always a valid prefix: an object whose value claims an IPv4 `/33` is
-/// refused when it is opened rather than decoded into nonsense.
+/// The archive check enforces the same rule the constructors do (host bits zero, a length
+/// the family allows), so a `Prefix` decoded from an object is always valid: an object
+/// whose value claims an IPv4 `/33` or `10.1.2.3/8` is refused when it is opened rather
+/// than decoded into nonsense.
+///
+/// The archived form has the same accessors (`addr`, `prefix_len`, `to_ipnet`, ...), so
+/// the zero-copy queries on a `Snapshot<Prefix>` answer without deserializing the value.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize,
 )]
@@ -157,39 +161,91 @@ impl SnapValue for Prefix {
     const TYPE_ID: &str = "snap.prefix:v1";
 }
 
-/// The length in an archived prefix does not fit its address family.
+impl ArchivedPrefix {
+    /// The network address as an `IpAddr`; host bits are zero.
+    pub const fn addr(&self) -> IpAddr {
+        self.addr.as_ipaddr()
+    }
+
+    /// The prefix length in bits.
+    pub const fn prefix_len(&self) -> u8 {
+        self.prefix_len
+    }
+
+    /// Whether this is an IPv4 prefix.
+    pub const fn is_ipv4(&self) -> bool {
+        matches!(self.addr, rkyv::net::ArchivedIpAddr::V4(_))
+    }
+
+    /// Whether this is an IPv6 prefix.
+    pub const fn is_ipv6(&self) -> bool {
+        matches!(self.addr, rkyv::net::ArchivedIpAddr::V6(_))
+    }
+
+    /// The same prefix as an `IpNet`.
+    pub fn to_ipnet(&self) -> IpNet {
+        // the archive check accepted only lengths its family allows, so this cannot fire
+        IpNet::new_assert(self.addr(), self.prefix_len)
+    }
+
+    /// The same prefix as an `Ipv4Net`, or `None` when this is an IPv6 prefix.
+    pub fn to_ipv4(&self) -> Option<Ipv4Net> {
+        match self.to_ipnet() {
+            IpNet::V4(net) => Some(net),
+            IpNet::V6(_) => None,
+        }
+    }
+
+    /// The same prefix as an `Ipv6Net`, or `None` when this is an IPv4 prefix.
+    pub fn to_ipv6(&self) -> Option<Ipv6Net> {
+        match self.to_ipnet() {
+            IpNet::V4(_) => None,
+            IpNet::V6(net) => Some(net),
+        }
+    }
+}
+
+impl fmt::Display for ArchivedPrefix {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.to_ipnet(), f)
+    }
+}
+
+/// A prefix in an archive is not canonical: host bits are set, or the length does not
+/// fit the family.
 ///
 /// Only a hand-built archive can carry such a value: the constructors refuse it, and
 /// this check refuses the object at open.
 #[derive(Debug)]
-struct PrefixLenOutOfRange;
+struct NotCanonicalPrefix;
 
-impl fmt::Display for PrefixLenOutOfRange {
+impl fmt::Display for NotCanonicalPrefix {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a prefix length does not fit its address family")
+        f.write_str("a prefix in the archive is not canonical")
     }
 }
 
-impl std::error::Error for PrefixLenOutOfRange {}
+impl std::error::Error for NotCanonicalPrefix {}
 
 // The archived form can be produced from bytes rather than through a constructor, so the
-// range rule is checked while an object is validated: an IPv4 value claiming `/33` makes
-// the open fail instead of decoding into a `Prefix` that cannot become an `IpNet`.
+// canonicality rule is checked while an object is validated: an IPv4 value claiming `/33`
+// or `10.1.2.3/8` makes the open fail instead of decoding into a `Prefix` that breaks
+// `addr()`'s and `to_ipnet()`'s contract.
 #[allow(unsafe_code)]
-// SAFETY: `verify` accepts exactly the values the constructors produce (a prefix length
-// in the family's range) and inspects only the two decoded fields.
+// SAFETY: `verify` accepts exactly the values the constructors produce: a prefix length
+// in the family's range and an address whose host bits are zero. It inspects only the
+// two decoded fields.
 unsafe impl<C> rkyv::bytecheck::Verify<C> for ArchivedPrefix
 where
     C: rkyv::rancor::Fallible + ?Sized,
     C::Error: rkyv::rancor::Source,
 {
     fn verify(&self, _context: &mut C) -> Result<(), C::Error> {
-        let max = match self.addr {
-            rkyv::net::ArchivedIpAddr::V4(_) => 32,
-            rkyv::net::ArchivedIpAddr::V6(_) => 128,
-        };
-        if self.prefix_len > max {
-            return Err(rkyv::rancor::Source::new(PrefixLenOutOfRange));
+        let canonical = IpNet::new(self.addr(), self.prefix_len)
+            .map(|net| net.addr() == net.network())
+            .unwrap_or(false);
+        if !canonical {
+            return Err(rkyv::rancor::Source::new(NotCanonicalPrefix));
         }
         Ok(())
     }

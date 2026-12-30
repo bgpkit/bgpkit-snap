@@ -638,16 +638,10 @@ where
             .filter(|s| s.checkpoint.is_none())
             .and_then(|s| s.base.clone())
         {
-            let raw = match std::fs::read(&path) {
-                Ok(raw) => raw,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    return Err(Error::BaseLost(format!(
-                        "the object this journal was attached to is gone: {path}"
-                    )))
-                }
-                Err(e) => return Err(Error::Io(e)),
-            };
-            let snap: Snapshot<T> = Snapshot::from_bytes(&raw).map_err(|e| match e {
+            let snap: Snapshot<T> = Snapshot::open(&path).map_err(|e| match e {
+                Error::Io(err) if err.kind() == std::io::ErrorKind::NotFound => Error::BaseLost(
+                    format!("the object this journal was attached to is gone: {path}"),
+                ),
                 // a base that no longer verifies was replaced under the journal
                 Error::ContentId => Error::BaseLost(format!(
                     "the object at {path} is not the one this journal was attached to"
@@ -689,15 +683,6 @@ where
 
         if let Some((base, file)) = state.as_ref().and_then(|s| s.checkpoint.clone()) {
             let path = self.dir.join(&file);
-            let raw = std::fs::read(&path).map_err(|e| match e.kind() {
-                // a missing checkpoint is a state problem the caller can repair
-                std::io::ErrorKind::NotFound => {
-                    Error::BadRecord("checkpoint named by state.json is missing")
-                }
-                // permission, a directory in its place, a broken mount: report what
-                // the file system said rather than guessing at its meaning
-                _ => Error::Io(e),
-            })?;
             struct KnownPayload(Option<u16>);
             impl crate::Validator for KnownPayload {
                 fn knows(&self, entry: &crate::Entry) -> bool {
@@ -705,8 +690,14 @@ where
                 }
             }
             let snap: Snapshot<T> =
-                match Snapshot::from_bytes_with(&raw, &KnownPayload(self.payload.map(|p| p.id))) {
+                match Snapshot::open_with(&path, &KnownPayload(self.payload.map(|p| p.id))) {
                     Ok(snap) => snap,
+                    // a missing checkpoint is a state problem the caller can repair
+                    Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                        return Err(Error::BadRecord(
+                            "checkpoint named by state.json is missing",
+                        ));
+                    }
                     // a checkpoint opened under another payload configuration is the
                     // mistake that costs the arena, so name it in the journal's terms
                     Err(Error::UnknownRequiredSection(id)) => {
@@ -715,6 +706,8 @@ where
                              not opened with; reopen it with that PayloadSection"
                         )));
                     }
+                    // permission, a directory in its place, a broken mount: report what
+                    // the file system said rather than guessing at its meaning
                     Err(e) => return Err(e),
                 };
             match snap.header().stream() {
@@ -1132,27 +1125,24 @@ where
         let Some((_, file)) = candidates.last() else {
             return Err(Error::BadOpts("there is no checkpoint to repair from"));
         };
-        let raw = std::fs::read(dir.join(file)).map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => {
-                Error::BadRecord("the newest checkpoint named on disk is gone")
-            }
-            _ => Error::Io(e),
-        })?;
-
+        let path = dir.join(file);
         struct KnownPayload(Option<u16>);
         impl crate::Validator for KnownPayload {
             fn knows(&self, entry: &crate::Entry) -> bool {
                 Some(entry.id) == self.0
             }
         }
-        let (generation, base) = {
-            let header = crate::Header::parse(&raw)?;
-            match header.stream() {
-                Some(s) if s.tree_id == tree_id => (s.generation, s.base_seq),
-                _ => return Err(Error::BadRecord("the checkpoint belongs to another tree")),
-            }
+        let snapshot = Snapshot::<T>::open_with(&path, &KnownPayload(payload.map(|p| p.id)))
+            .map_err(|e| match e {
+                Error::Io(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    Error::BadRecord("the newest checkpoint named on disk is gone")
+                }
+                other => other,
+            })?;
+        let (generation, base) = match snapshot.header().stream() {
+            Some(s) if s.tree_id == tree_id => (s.generation, s.base_seq),
+            _ => return Err(Error::BadRecord("the checkpoint belongs to another tree")),
         };
-        let snapshot = Snapshot::<T>::from_bytes_with(&raw, &KnownPayload(payload.map(|p| p.id)))?;
 
         // the state written below must describe the object that exists, not the
         // configuration the caller happened to pass. Comparing every non-family

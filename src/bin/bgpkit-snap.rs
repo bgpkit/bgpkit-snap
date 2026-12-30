@@ -311,13 +311,17 @@ fn verify(file: &str, json: bool) -> Result<(), Box<dyn std::error::Error>> {
     let raw = std::fs::read(file)?;
     // container level: header, layout, table, content id. Needs no value type.
     let header = bgpkit_snap::verify_bytes(&raw)?;
+    let recorded = bgpkit_snap::recorded_counts(&raw)?;
+    // the typed layer opens the file again through `open`, which reads into the aligned
+    // buffer once; keeping `raw` alive across that would hold two copies of the object
+    drop(raw);
     let typed = ValueType::from_type_id(&header.type_id_str());
     let entries = match typed {
-        Some(ValueType::U8) => Some(Snapshot::<u8>::from_bytes(&raw)?.len()),
-        Some(ValueType::U16) => Some(Snapshot::<u16>::from_bytes(&raw)?.len()),
-        Some(ValueType::U32) => Some(Snapshot::<u32>::from_bytes(&raw)?.len()),
-        Some(ValueType::U64) => Some(Snapshot::<u64>::from_bytes(&raw)?.len()),
-        Some(ValueType::U128) => Some(Snapshot::<u128>::from_bytes(&raw)?.len()),
+        Some(ValueType::U8) => Some(Snapshot::<u8>::open(file)?.len()),
+        Some(ValueType::U16) => Some(Snapshot::<u16>::open(file)?.len()),
+        Some(ValueType::U32) => Some(Snapshot::<u32>::open(file)?.len()),
+        Some(ValueType::U64) => Some(Snapshot::<u64>::open(file)?.len()),
+        Some(ValueType::U128) => Some(Snapshot::<u128>::open(file)?.len()),
         None => None,
     };
     if json {
@@ -333,7 +337,7 @@ fn verify(file: &str, json: bool) -> Result<(), Box<dyn std::error::Error>> {
         );
         return Ok(());
     }
-    if let (Some(decoded), Some(recorded)) = (entries, bgpkit_snap::recorded_counts(&raw)?) {
+    if let (Some(decoded), Some(recorded)) = (entries, recorded) {
         if decoded as u64 != recorded.entries {
             return Err(std::io::Error::other(format!(
                 "the body holds {decoded} entries, the object records {}",

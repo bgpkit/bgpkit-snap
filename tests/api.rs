@@ -164,13 +164,42 @@ fn build_empty() -> Vec<u8> {
 
 #[test]
 fn an_aligned_buffer_opens_without_copying() {
+    use bgpkit_snap::header::HEADER_LEN;
+    use bgpkit_snap::{Entry, Validator};
+
     let mut w: Writer<V> = Writer::new();
     w.insert("10.0.0.0/8".parse().unwrap(), V(1)).unwrap();
     let bytes = w.finish(&Opts::now()).unwrap();
+
     let mut aligned = bgpkit_snap::rkyv::util::AlignedVec::with_capacity(bytes.len());
     aligned.extend_from_slice(&bytes);
+    let base = aligned.as_ptr() as usize;
     let snap: Snapshot<V> = Snapshot::from_aligned(aligned).expect("an aligned object opens");
     assert_eq!(snap.len(), 1);
+    // the table bytes sit at `base + HEADER_LEN` in the buffer that was passed in; if
+    // `from_aligned` had copied the buffer this pointer would be somewhere else
+    assert_eq!(
+        snap.table_bytes().as_ptr() as usize,
+        base + HEADER_LEN,
+        "from_aligned must keep the buffer it was handed"
+    );
+
+    // the validator-carrying form reads the same buffer the same way
+    struct Nothing;
+    impl Validator for Nothing {
+        fn knows(&self, _entry: &Entry) -> bool {
+            false
+        }
+    }
+    let mut aligned = bgpkit_snap::rkyv::util::AlignedVec::with_capacity(bytes.len());
+    aligned.extend_from_slice(&bytes);
+    let base = aligned.as_ptr() as usize;
+    let snap: Snapshot<V> = Snapshot::from_aligned_with(aligned, &Nothing).expect("opens");
+    assert_eq!(
+        snap.table_bytes().as_ptr() as usize,
+        base + HEADER_LEN,
+        "from_aligned_with must keep the buffer it was handed"
+    );
 }
 
 #[test]

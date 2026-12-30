@@ -34,7 +34,7 @@ pub use prefix_trie;
 /// though this re-export exists.
 pub use rkyv;
 use rkyv::util::AlignedVec;
-use std::io::Write;
+use std::io::{Read, Write};
 
 pub mod header;
 pub mod journal;
@@ -1173,12 +1173,17 @@ impl Validator for NoValidator {}
 /// changed in place would be undefined behaviour under the archived tries, so there is
 /// no mapped path and the bytes stay a private copy.
 ///
-/// `Clone` is cheap: a clone shares the same bytes behind one reference count rather
-/// than copying the object, so a snapshot is an immutable shared handle. Clone it to
-/// share one object across threads or tasks (or keep it in an `Arc` if the readers swap
-/// the whole `Snapshot` for a newer object).
+/// `Clone` is O(1): a clone is one reference-count bump that shares the whole object
+/// (bytes, header and section table), so a snapshot is an immutable shared handle. Clone
+/// it to share one object across threads or tasks (or keep it in an `Arc` if the readers
+/// swap the whole `Snapshot` for a newer object).
 pub struct Snapshot<T: SnapValue> {
-    bytes: Arc<AlignedVec>,
+    inner: Arc<Inner<T>>,
+}
+
+/// Everything a `Snapshot` shares with its clones.
+struct Inner<T: SnapValue> {
+    bytes: AlignedVec,
     header: Header,
     sections: Vec<SectionRef>,
     table_range: (usize, usize),
@@ -1186,15 +1191,10 @@ pub struct Snapshot<T: SnapValue> {
 }
 
 impl<T: SnapValue> Clone for Snapshot<T> {
-    /// Share the bytes: `clone` is O(1) and copies no object data. The header and the
-    /// section table are copied, which is a few hundred bytes.
+    /// Share the object: `clone` is O(1) and copies nothing.
     fn clone(&self) -> Self {
         Self {
-            bytes: Arc::clone(&self.bytes),
-            header: self.header,
-            sections: self.sections.clone(),
-            table_range: self.table_range,
-            _t: std::marker::PhantomData,
+            inner: Arc::clone(&self.inner),
         }
     }
 }
@@ -1202,29 +1202,76 @@ impl<T: SnapValue> Clone for Snapshot<T> {
 impl<T: SnapValue> fmt::Debug for Snapshot<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Snapshot")
-            .field("content_id", &self.header.content_id_hex())
-            .field("sections", &self.sections.len())
+            .field("content_id", &self.inner.header.content_id_hex())
+            .field("sections", &self.inner.sections.len())
             .finish()
     }
 }
 
 /// Read a whole file into the aligned buffer the archives are read from.
 ///
-/// `std::fs::read` would build a `Vec` first and the reader would then copy it into an
-/// aligned buffer; reading straight into the aligned buffer keeps one copy of the object
-/// in memory instead of two.
+/// The fixed header is read and checked first, so a file that is not a snap object, or
+/// whose declared length disagrees with its size, is refused before anything as large as
+/// the declared object is allocated. The rest is read straight into the aligned buffer
+/// (`std::fs::read` would build a `Vec` first and the reader would then copy it in), so
+/// the object is held once rather than twice.
 fn read_aligned(path: &std::path::Path) -> Result<AlignedVec, Error> {
     let mut file = std::fs::File::open(path)?;
-    // the size is a capacity hint only: `extend_from_reader` reads to end of file, so a
-    // file that grows or shrinks while being read is still read whole
-    let hint = file
+    let mut head = [0u8; HEADER_LEN];
+    let got = read_up_to(&mut file, &mut head)?;
+    let header = Header::parse(&head[..got])?;
+
+    let regular_len = file
         .metadata()
         .ok()
-        .and_then(|m| usize::try_from(m.len()).ok())
-        .unwrap_or(0);
-    let mut aligned = AlignedVec::with_capacity(hint);
+        .filter(|m| m.file_type().is_file())
+        .map(|m| m.len());
+    let mut aligned = match regular_len {
+        Some(actual) if actual == header.file_len => {
+            // the declared length is what the buffer will hold; a crafted header cannot
+            // ask for more than an aligned buffer can address
+            if header.file_len > AlignedVec::<16>::MAX_CAPACITY as u64 {
+                return Err(Error::BadHeader(
+                    "file length is larger than this reader can hold",
+                ));
+            }
+            let mut aligned = AlignedVec::with_capacity(header.file_len as usize);
+            aligned.extend_from_slice(&head[..got]);
+            aligned
+        }
+        Some(actual) => {
+            // the declared length and the size on disk disagree; the reader refuses the
+            // object either way, and refusing here does not allocate the declared size
+            // first
+            return Err(Error::Truncated {
+                need: usize::try_from(header.file_len).unwrap_or(usize::MAX),
+                have: usize::try_from(actual).unwrap_or(usize::MAX),
+            });
+        }
+        None => {
+            // not a regular file (a pipe, a device): its size says nothing, so the
+            // buffer grows as the bytes arrive
+            let mut aligned = AlignedVec::new();
+            aligned.extend_from_slice(&head[..got]);
+            aligned
+        }
+    };
     aligned.extend_from_reader(&mut file)?;
     Ok(aligned)
+}
+
+/// Read up to `buf.len()` bytes, stopping at end of file; returns how many were read.
+fn read_up_to(file: &mut std::fs::File, buf: &mut [u8]) -> Result<usize, Error> {
+    let mut got = 0;
+    while got < buf.len() {
+        match file.read(&mut buf[got..]) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(Error::Io(e)),
+        }
+    }
+    Ok(got)
 }
 
 impl<T: SnapValue> Snapshot<T> {
@@ -1272,6 +1319,10 @@ impl<T: SnapValue> Snapshot<T> {
         T::Archived:
             for<'a> rkyv::bytecheck::CheckBytes<rkyv::api::high::HighValidator<'a, RkyvError>>,
     {
+        // check the header before copying: a slice that is not a snap object is refused
+        // without an allocation as large as the input
+        let header = Header::parse(raw)?;
+        header.check_layout(raw.len())?;
         let mut aligned = AlignedVec::with_capacity(raw.len());
         aligned.extend_from_slice(raw);
         Self::from_aligned_with(aligned, validator)
@@ -1325,15 +1376,17 @@ impl<T: SnapValue> Snapshot<T> {
         }
 
         let snap = Snapshot {
-            bytes: Arc::new(aligned),
-            header,
-            sections,
-            table_range: (table_start, table_end),
-            _t: std::marker::PhantomData,
+            inner: Arc::new(Inner {
+                bytes: aligned,
+                header,
+                sections,
+                table_range: (table_start, table_end),
+                _t: std::marker::PhantomData,
+            }),
         };
 
         let view = snap.view();
-        for SectionRef { entry, .. } in &snap.sections {
+        for SectionRef { entry, .. } in &snap.inner.sections {
             let known = matches!(entry.id, ID_V4 | ID_V6 | header::ID_STATS);
             if entry.required && !known && !validator.knows(entry) {
                 return Err(Error::UnknownRequiredSection(entry.id));
@@ -1347,40 +1400,43 @@ impl<T: SnapValue> Snapshot<T> {
     /// The table bytes, for a reader that wants to list sections without
     /// touching the body.
     pub fn table_bytes(&self) -> &[u8] {
-        &self.bytes[self.table_range.0..self.table_range.1]
+        let inner = &self.inner;
+        &inner.bytes[inner.table_range.0..inner.table_range.1]
     }
 
     /// The section table, in file order.
     pub fn entries(&self) -> Vec<Entry> {
-        self.sections.iter().map(|s| s.entry).collect()
+        self.inner.sections.iter().map(|s| s.entry).collect()
     }
 
     /// The parsed header, including the claims `open` verified.
     pub fn header(&self) -> &Header {
-        &self.header
+        &self.inner.header
     }
 
     /// The content id as hex: what names this object's content, not its provenance.
     pub fn content_id(&self) -> String {
-        self.header.content_id_hex()
+        self.inner.header.content_id_hex()
     }
 
     /// The raw bytes of a section, exactly as written.
     pub fn section_bytes(&self, id: u16) -> Option<&[u8]> {
-        self.sections
+        self.inner
+            .sections
             .iter()
             .find(|s| s.entry.id == id)
-            .map(|s| &self.bytes[s.offset..s.offset + s.len])
+            .map(|s| &self.inner.bytes[s.offset..s.offset + s.len])
     }
 
     /// What a `Validator` is handed: the header, the section table and the raw
     /// bytes, after the container and both trie archives have been checked.
     pub fn view(&self) -> SnapshotView<'_> {
+        let inner = &self.inner;
         SnapshotView {
-            header: &self.header,
-            sections: &self.sections,
-            bytes: self.bytes.as_slice(),
-            table: &self.bytes[self.table_range.0..self.table_range.1],
+            header: &inner.header,
+            sections: &inner.sections,
+            bytes: inner.bytes.as_slice(),
+            table: &inner.bytes[inner.table_range.0..inner.table_range.1],
         }
     }
 
@@ -1389,13 +1445,14 @@ impl<T: SnapValue> Snapshot<T> {
         T::Archived:
             for<'a> rkyv::bytecheck::CheckBytes<rkyv::api::high::HighValidator<'a, RkyvError>>,
     {
+        let inner = &self.inner;
         for SectionRef {
             entry,
             offset: off,
             len,
-        } in &self.sections
+        } in &inner.sections
         {
-            let slice = &self.bytes[*off..*off + *len];
+            let slice = &inner.bytes[*off..*off + *len];
             match entry.id {
                 ID_V4 => {
                     rkyv::access::<ArchivedPrefixMap<Ipv4Net, T>, RkyvError>(slice)
@@ -1557,8 +1614,8 @@ mod tests {
         let snap: Snapshot<u32> = Snapshot::from_bytes(&bytes).unwrap();
         let clone = snap.clone();
         assert!(
-            Arc::ptr_eq(&snap.bytes, &clone.bytes),
-            "a clone must share the object's bytes instead of copying them"
+            Arc::ptr_eq(&snap.inner, &clone.inner),
+            "a clone must share the whole object instead of copying it"
         );
         assert_eq!(clone.len(), 1);
     }
